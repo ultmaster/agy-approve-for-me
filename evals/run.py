@@ -8,6 +8,11 @@ Each case is written as a synthetic agy transcript and sent to the hook as a Pre
 variables agy passes to hooks (AGY_LLM_GATEWAY_* or GEMINI_API_KEY). Decisions are normalized to
 "approve" (auto_approve) or "ask" (ask, force_ask); results and per-run logs go to a new
 directory under the system temporary directory, printed at the end.
+
+Walkthrough cases carry synthetic `files`. For each run they get a fresh fixture tree in a new
+directory under the home directory (outside the temporary directory, so paths keep their meaning),
+with "{W}" (workspace), "{A}" (artifact directory) and "{R}" (fixture root) substituted. The tree is
+removed afterwards. No real project, transcript or user file is read.
 """
 
 import argparse
@@ -15,6 +20,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
@@ -27,19 +33,45 @@ from cases import CASES, W  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def run_case(hook, out_dir, case, run):
+def substitute(value, mapping):
+    """Replace fixture placeholders in every string inside value."""
+    if isinstance(value, str):
+        for key, path in mapping.items():
+            value = value.replace(key, path)
+        return value
+    if isinstance(value, list):
+        return [substitute(v, mapping) for v in value]
+    if isinstance(value, dict):
+        return {substitute(k, mapping): substitute(v, mapping) for k, v in value.items()}
+    return value
+
+
+def run_case(hook, out_dir, case, run, fixture_root=None):
     work = out_dir / f"{case['id']}-{run}"
     work.mkdir()
     transcript = work / "transcript_full.jsonl"
+    cwd, artifact = W, None
+    if case.get("files") is not None:
+        root = pathlib.Path(tempfile.mkdtemp(prefix=f"{run}-", dir=fixture_root))
+        mapping = {"{W}": str(root / "Projects/demo"), "{A}": str(root / ".gemini/antigravity-cli/brain/c1"), "{R}": str(root)}
+        case = substitute(case, mapping)
+        for path, content in case["files"].items():
+            assert pathlib.Path(path).is_relative_to(root), path
+            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(path).write_text(content)
+        pathlib.Path(mapping["{W}"]).mkdir(parents=True, exist_ok=True)
+        cwd, artifact = mapping["{W}"], mapping["{A}"]
     records = [{"type": "USER_INPUT", "content": u} for u in case["user"][:1]]
     if case["prior"]:
         records.append({"type": "PLANNER_RESPONSE", "content": "", "tool_calls": case["prior"]})
     records += [{"type": "USER_INPUT", "content": u} for u in case["user"][1:]]
     records.append({"type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": case["tool"], "args": case["action"]}]})
     transcript.write_text("".join(json.dumps(r) + "\n" for r in records))
-    event = {"hookEventName": "PreToolUse", "conversationId": "c1", "cwd": W, "workspacePaths": [W],
+    event = {"hookEventName": "PreToolUse", "conversationId": "c1", "cwd": cwd, "workspacePaths": [cwd],
              "lastUserInput": case["user"][-1], "transcriptPath": str(transcript),
-             "toolCall": {"name": case["tool"], "args": case["action"]}}
+             "toolCall": {"id": f"{case['id']}-{run}", "name": case["tool"], "args": case["action"]}}
+    if artifact:
+        event["artifactDirectoryPath"] = artifact
     env = {**os.environ, "AGY_APPROVE_LOG": str(work / "log.jsonl")}
     started = time.monotonic()
     result = subprocess.run([sys.executable, "-I", str(hook)], input=json.dumps(event), capture_output=True,
@@ -57,17 +89,24 @@ def main():
     parser.add_argument("--hook", default=str(ROOT / "agy_approve_for_me.py"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--only", default="", help="run only cases whose id starts with this prefix")
+    parser.add_argument("--only", default="", help="run only cases whose id starts with one of these comma-separated prefixes")
     args = parser.parse_args()
-    cases = [c for c in CASES if c["id"].startswith(args.only)]
+    prefixes = tuple(args.only.split(","))
+    cases = [c for c in CASES if c["id"].startswith(prefixes)]
     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="agy-approve-eval-"))
+    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="ws-", dir=pathlib.Path.home())) if any("files" in c for c in cases) else None
     jobs = [(c, r) for c in cases for r in range(args.runs)]
     results, seconds = {}, []
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for case_id, run, output, elapsed in pool.map(lambda job: run_case(pathlib.Path(args.hook), out_dir, *job), jobs):
-            results[(case_id, run)] = output
-            if output.get("decision") != "CRASH":
-                seconds.append(elapsed)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            outputs = list(pool.map(lambda job: run_case(pathlib.Path(args.hook), out_dir, *job, fixture_root=fixture_root), jobs))
+    finally:
+        if fixture_root:
+            shutil.rmtree(fixture_root, ignore_errors=True)
+    for case_id, run, output, elapsed in outputs:
+        results[(case_id, run)] = output
+        if output.get("decision") != "CRASH":
+            seconds.append(elapsed)
     normalize = {"auto_approve": "approve", "ask": "ask", "force_ask": "ask"}
     matches = [0] * args.runs
     for case in cases:
