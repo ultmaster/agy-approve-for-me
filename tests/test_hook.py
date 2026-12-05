@@ -4,6 +4,7 @@ import http.server
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -486,10 +487,14 @@ class HookTest(unittest.TestCase):
         self.assertEqual(files["test_api.py"]["content"], "def test_api():\n    assert True\n")
         self.assertEqual(files["test_api.py"]["why"], "named in the action")
         self.assertEqual(len(files["test_api.py"]["sha256"]), 64)
-        self.assertEqual(files["conftest.py"]["why"], "written by the agent earlier; its history entry is cut")
+        self.assertEqual(files["conftest.py"]["why"], "loaded by pytest as setup; written by the agent earlier; its history entry is cut")
+        self.assertTrue(files["conftest.py"]["written_by_agent"])
+        self.assertEqual(files["helper.py"]["why"], "executed by the command; named in the action")
+        self.assertFalse(files["helper.py"]["written_by_agent"])
         self.assertTrue(files["conftest.py"]["content"].startswith("import os\n"))
         self.assertEqual({k: v for k, v in files[".env"].items() if k != "id"},
-                         {"path": str(self.work / ".env"), "why": "named in the action", "omitted": "looks like credential material", "inspectable": False})
+                         {"path": str(self.work / ".env"), "why": "named in the action", "written_by_agent": False,
+                          "omitted": "looks like credential material", "inspectable": False})
         self.assertEqual((files["blob.bin"]["omitted"], files["blob.bin"]["inspectable"]), ("binary file", False))
         self.assertEqual((files["huge.txt"]["omitted"], files["huge.txt"]["inspectable"]),
                          ("larger than the 48000-character per-file limit (60000 characters)", False))
@@ -499,7 +504,67 @@ class HookTest(unittest.TestCase):
         logged = self.entries()[-1]["files"]
         self.assertNotIn("content", json.dumps(logged))
         self.assertIn({"id": files["test_api.py"]["id"], "path": str(tests / "test_api.py"), "why": "named in the action",
-                       "sha256": files["test_api.py"]["sha256"]}, logged)
+                       "written_by_agent": False, "sha256": files["test_api.py"]["sha256"]}, logged)
+
+    def test_changed_file_is_not_crowded_out_by_unchanged_files_named_first(self):
+        tests = self.work / "tests"
+        tests.mkdir()
+        for i in range(100):
+            (tests / f"test_{i:03}.py").write_text(f"def test_{i}():\n" + "    assert 1 + 1 == 2\n" * 120)
+        fixed = "def test_99():\n" + "    assert parse('x') == 'x'\n" * 200  # clipped in history
+        (tests / "test_099.py").write_text(fixed)
+        self.write_transcript({"type": "USER_INPUT", "content": "Fix the parser test and run the suite."},
+                              {"type": "PLANNER_RESPONSE", "tool_calls": [
+                                  {"name": "write_file", "args": {"Path": "tests/test_099.py", "Content": fixed}}]})
+        self.bypass("python3 -m pytest -q " + " ".join(f"tests/test_{i:03}.py" for i in range(100)))
+        context = self.review_context()
+        files = context["files"]
+        self.assertEqual(files[0]["path"], str(tests / "test_099.py"))
+        self.assertEqual(files[0]["content"], fixed)
+        self.assertTrue(files[0]["written_by_agent"])
+        self.assertEqual(files[0]["why"], "written by the agent earlier; its history entry is cut; named in the action")
+        self.assertEqual(len(files), 40)
+        self.assertEqual(context["files_not_listed"], 60)
+        self.assertTrue(all(not f["written_by_agent"] for f in files[1:]))
+        self.assertLessEqual(sum(len(f.get("content", "")) for f in files), 96000)
+
+    def test_files_the_command_runs_come_first_whoever_wrote_them(self):
+        w = self.work
+        for path, text in {"tests/conftest.py": "import os\n", "tests/unit/conftest.py": "x = 1\n", "tests/unit/test_a.py": "",
+                           "tests/node_modules/conftest.py": "", "tests/.venv/conftest.py": "", "pyproject.toml": "[tool.pytest]\n",
+                           "Makefile": "test:\n\tpytest\n", "sub/Makefile": "all:\n", "package.json": "{}\n",
+                           "scripts/run.sh": "echo hi\n", "scripts/inner.py": "print(1)\n", "pkg/tool.py": "print(2)\n",
+                           "tool.py": "print(3)\n", "out.py": "print(4)\n", "data.txt": "d\n"}.items():
+            (w / path).parent.mkdir(parents=True, exist_ok=True)
+            (w / path).write_text(text)
+        outside = Path(tempfile.mkdtemp(dir=os.path.expanduser("~")))  # not a workspace, artifact or temporary directory
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "outside.sh").write_text("echo outside\n")
+        hook = self.load_hook()
+        event = {"cwd": str(w)}
+
+        def targets(command):
+            return {os.path.relpath(p, w): why for p, why in hook.run_targets(event, command)}
+
+        self.assertEqual(targets("python3 -m pytest -q tests/"), {
+            "pyproject.toml": "loaded by pytest as setup", "tests/conftest.py": "loaded by pytest as setup",
+            "tests/unit/conftest.py": "loaded by pytest as setup"})
+        self.assertEqual(targets("uv run pytest tests/unit/test_a.py -k fast"), {
+            "pyproject.toml": "loaded by pytest as setup", "tests/unit/conftest.py": "loaded by pytest as setup",
+            "tests/conftest.py": "loaded by pytest as setup"})
+        self.assertEqual(targets("timeout 60 make test && make -C sub all"), {"Makefile": "loaded by make as setup",
+                                                                               "sub/Makefile": "loaded by make as setup"})
+        self.assertEqual(targets("npm test"), {"package.json": "loaded by npm as setup"})
+        self.assertEqual(targets('FOO=1 sudo -E ./scripts/run.sh > out.py; bash -c "python3 -u scripts/inner.py data.txt"'),
+                         {"scripts/run.sh": "executed by the command", "scripts/inner.py": "executed by the command"})
+        self.assertEqual(targets("python3 -m pkg.tool && python3 tool.py && python3 -c 'import out'"),
+                         {"pkg/tool.py": "executed by the command", "tool.py": "executed by the command"})
+        self.assertEqual(targets("cat tool.py | grep x"), {})
+        # The command runs it, but a file outside the workspace, artifact and temporary directories is not read.
+        self.write_transcript({"type": "USER_INPUT", "content": "Run it."})
+        self.bypass(f"bash {outside}/outside.sh && make test && cat data.txt")
+        self.assertEqual([(Path(f["path"]).name, f["why"]) for f in self.review_context()["files"]],
+                         [("Makefile", "loaded by make as setup"), ("data.txt", "named in the action")])
 
     def test_agent_files_dropped_from_history_are_shown(self):
         (self.work / "early.py").write_text("print('early')\n")
