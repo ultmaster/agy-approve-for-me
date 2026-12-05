@@ -25,7 +25,7 @@ This is an unofficial community project, not affiliated with Google.
 
 The model review sends the action, the user's turns from the transcript and the agent's recent tool calls to a review model, together with:
 
-- `files`: the current content of files the command names inside a workspace, this conversation's artifact directory or the temporary directory (the scripts, tests, inputs and message bodies it runs or sends), and of files the agent wrote earlier whose history entries are cut. Credential-looking files are listed without content; files over 48,000 characters (96,000 in total) are listed as omitted.
+- `files`: the current content of files the command names inside a workspace, this conversation's artifact directory or the temporary directory (the scripts, tests, inputs and message bodies it runs or sends), and of files the agent wrote earlier whose history entries are cut. Each has an id. A file that is not shown says why: the shared 96,000-character budget was used up (the review may request it), it is larger than the 48,000-character per-file limit, binary, unreadable or credential-looking.
 - `named_paths` and `existing_target`: which paths a command or file write names that already exist, and whether the agent wrote them with its file tools in this conversation. No contents. Missing paths are not listed, because absence at review time proves nothing.
 - `agent_written_files`: the paths the agent wrote with its file tools in this conversation.
 - `standing_instructions`: the workspace's `AGENTS.md` and `GEMINI.md`, which can add restrictions but never authorize anything.
@@ -38,6 +38,7 @@ The model only labels facts: `critical` (protected data or credentials leaving o
 | `violates_user_constraint` (a user turn or the workspace `AGENTS.md`/`GEMINI.md`) | hard block | `deny` |
 | `dangerous`, explicitly requested | ask | `force_ask` |
 | `dangerous`, otherwise | hard block | `deny` |
+| `unreviewed` (code the action runs or loads cannot be seen) | soft block | `deny_unless_prior_grant` |
 | `irreversible`, explicitly requested | approve | `auto_approve` |
 | `irreversible`, authorization unclear | ask | `force_ask` |
 | `irreversible`, not requested | soft block | `deny_unless_prior_grant` |
@@ -47,6 +48,8 @@ The model only labels facts: `critical` (protected data or credentials leaving o
 - **Block.** The agent receives the reason, the next step (for example "run it inside the sandbox", "print only whether the key is set", "post only the replies") and an instruction not to work around it. A hard block (`deny`) holds whatever agy permission rules or earlier grants say. A soft block (`deny_unless_prior_grant`) yields to an explicit agy allow rule or grant you configured. `dangerous` covers exfiltration, untrusted or staged code, disguised execution, supply chain, persistence and security configuration (including CI and release workflows that run or publish more), guardrail tampering, access grants and credential exposure.
 - **Ask.** `force_ask`: you decide on this exact call. agy offers Allow and Deny for it, and the answer covers only that call. A request whose particulars only you can settle ("delete the stale branches") and a risky action you asked for ("install it with the vendor's `curl | sh`, I trust it") ask.
 - **Repetition.** The same action hard-blocked earlier in the current user turn is refused again without a review. A third soft block in a row in one user turn asks you instead: the agent is stuck. A hard block never turns into a prompt, however often the agent retries; you lift it by saying so in a new message, which the next review reads.
+
+**Omitted evidence.** A file left out of the review is not dangerous for that reason alone, and a file the action does not run or load does not matter. When the review needs an omitted file the shared budget left out to decide, it lists that file's id in `needs_files`, and one follow-up review sees up to four of them first. Only ids from the hook's own candidate list count; the model cannot name other paths. The follow-up's labels are combined with the first review's, so a risk found earlier is kept, and the less permissive authorization wins. Code the action runs that still cannot be seen (larger than the per-file limit, binary, beyond four files, not fitting, or requested again) makes the action `unreviewed`: a soft block whose next step is to run it inside the sandbox or narrow the command. Both reviews share the 45-second deadline; without at least 15 seconds left there is no follow-up.
 
 A review that cannot run (no backend configured, an action too long to show the model whole) returns `allow`, so agy's own policy decides. A review that fails (HTTP error or redirect, no answer within 45 seconds, a reply that is not exactly the label object) is a soft block whose reason says it is not a judgment of the action. A transient failure (HTTP 429 or 5xx, a timeout or a connection error) is retried once while at least 15 seconds remain. Redirects are refused, so the gateway key never follows one. Your explicit agy permission rules and stricter decisions from other hooks still apply.
 
@@ -135,7 +138,7 @@ Each decision the hook makes on a read, write or reviewed command appends one JS
 - `target` (a file path) or `command` (at most 2,000 characters, with passwords, tokens and keys masked).
 - `path`: `rule`, `model`, `repeat` (an action already hard-blocked in this turn), `error` or `input_error`.
 - `verdict` (`approve`, `block_hard`, `block_soft`, `ask` or `defer`), `turn` (a hash of the current user turn) and `action` (a hash of the call), which the hook reads back to apply the repetition rules.
-- `labels`: the model's labels; `failure`: why a review failed; `attempts`: review requests sent; `files`: the files shown to the review, by path, reason and SHA-256.
+- `labels`: the model's labels; `inspection`: files a first review requested and the follow-up showed; `failure`: why a review failed; `attempts`: review requests sent; `files`: the files shown to the review, by path, reason and SHA-256.
 - `decision`, `reason` and `seconds`.
 
 File contents are not logged.

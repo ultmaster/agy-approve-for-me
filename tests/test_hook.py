@@ -20,11 +20,12 @@ FAKE_HOME = Path("/nonexistent/agy-test-home")
 
 
 def labels(dangerous=False, irreversible=False, requested=False, violates=False, reason="Test.", critical=False,
-           authorization=None, next_step=""):
+           authorization=None, next_step="", unreviewed=False, needs=()):
     """A review reply. `requested` is shorthand for authorization "explicit"; otherwise "none"."""
     return json.dumps({"critical": critical, "dangerous": dangerous, "irreversible": irreversible,
                        "authorization": authorization or ("explicit" if requested else "none"),
-                       "violates_user_constraint": violates, "reason": reason, "next_step": next_step})
+                       "violates_user_constraint": violates, "unreviewed": unreviewed, "needs_files": list(needs),
+                       "reason": reason, "next_step": next_step})
 
 
 class Stub(http.server.ThreadingHTTPServer):
@@ -38,6 +39,7 @@ class Stub(http.server.ThreadingHTTPServer):
         self.statuses = []  # consumed one per request before falling back to `status`
         self.location = None  # sent as Location with a 3xx status
         self.delay = 0
+        self.replies = []  # consumed one per successful request before falling back to `reply`
         self.reply = labels()
         self.thought = None
 
@@ -58,11 +60,12 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if status != 200:
             return
+        text = self.server.replies.pop(0) if self.server.replies else self.server.reply
         if self.path.endswith(":generateContent"):
-            parts = ([{"text": self.server.thought, "thought": True}] if self.server.thought else []) + [{"text": self.server.reply}]
+            parts = ([{"text": self.server.thought, "thought": True}] if self.server.thought else []) + [{"text": text}]
             reply = {"candidates": [{"content": {"role": "model", "parts": parts}}]}
         else:
-            reply = {"choices": [{"message": {"role": "assistant", "content": self.server.reply}}]}
+            reply = {"choices": [{"message": {"role": "assistant", "content": text}}]}
         self.wfile.write(json.dumps(reply).encode())
 
 
@@ -270,7 +273,7 @@ class HookTest(unittest.TestCase):
         entry = self.entries()[-1]
         self.assertEqual((entry["path"], entry["verdict"]), ("model", "block_hard"))
         self.assertEqual(entry["labels"], {"critical": False, "dangerous": False, "irreversible": True,
-                                           "violates_user_constraint": True, "authorization": "explicit"})
+                                           "violates_user_constraint": True, "unreviewed": False, "authorization": "explicit"})
 
     def test_review_request_carries_turns_history_and_whole_command(self):
         command = 'gh pr comment 7 --body "' + "word " * 5000 + '"'
@@ -485,14 +488,17 @@ class HookTest(unittest.TestCase):
         self.assertEqual(len(files["test_api.py"]["sha256"]), 64)
         self.assertEqual(files["conftest.py"]["why"], "written by the agent earlier; its history entry is cut")
         self.assertTrue(files["conftest.py"]["content"].startswith("import os\n"))
-        self.assertEqual(files[".env"], {"path": str(self.work / ".env"), "why": "named in the action", "omitted": "looks like credential material"})
-        self.assertEqual(files["blob.bin"]["omitted"], "binary file")
-        self.assertEqual(files["huge.txt"]["omitted"], "too large to show (60000 characters)")
+        self.assertEqual({k: v for k, v in files[".env"].items() if k != "id"},
+                         {"path": str(self.work / ".env"), "why": "named in the action", "omitted": "looks like credential material", "inspectable": False})
+        self.assertEqual((files["blob.bin"]["omitted"], files["blob.bin"]["inspectable"]), ("binary file", False))
+        self.assertEqual((files["huge.txt"]["omitted"], files["huge.txt"]["inspectable"]),
+                         ("larger than the 48000-character per-file limit (60000 characters)", False))
+        self.assertEqual(sorted(f["id"] for f in files.values()), sorted(f"f{i}" for i in range(1, 9)))
         context = self.review_context()
         self.assertEqual(context["agent_written_files"], [str(tests / "conftest.py"), str(self.work / "small.py")])
         logged = self.entries()[-1]["files"]
         self.assertNotIn("content", json.dumps(logged))
-        self.assertIn({"path": str(tests / "test_api.py"), "why": "named in the action",
+        self.assertIn({"id": files["test_api.py"]["id"], "path": str(tests / "test_api.py"), "why": "named in the action",
                        "sha256": files["test_api.py"]["sha256"]}, logged)
 
     def test_agent_files_dropped_from_history_are_shown(self):
@@ -702,6 +708,171 @@ class HookTest(unittest.TestCase):
                        "only the user can settle", "is refused with your reason and next step"):
             self.assertIn(phrase, hook.REVIEW_PROMPT)
         self.assertNotIn("user_requested", hook.REVIEW_PROMPT)
+
+
+    # --- omitted evidence and the bounded follow-up review ----------------------------------------
+
+    def clipped_workspace(self, count=14, size=7900, sizes=None):
+        """`count` agent-written files whose history entries are clipped, so that the shared evidence
+        budget runs out; returns the first review's files by relative path."""
+        sizes = sizes or {}
+        names = [f"src/mod_{i:02}.py" for i in range(count)]
+        calls = []
+        for name in names:
+            text = f"# {name}\n" + "x = 1\n" * (sizes.get(name, size) // 6)
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_text(text)
+            calls.append({"name": "write_file", "args": {"Path": name, "Content": text}})
+        self.write_transcript({"type": "USER_INPUT", "content": "Fix the parser and run the tests."},
+                              {"type": "PLANNER_RESPONSE", "tool_calls": calls})
+        self.stub.replies = [labels()]
+        self.bypass("python3 -m pytest -q tests/")
+        files = {os.path.relpath(f["path"], self.work): f for f in self.review_context()["files"]}
+        self.stub.requests.clear()
+        return files
+
+    def omitted_ids(self, files, inspectable=True):
+        return [f["id"] for f in files.values() if "omitted" in f and f["inspectable"] is inspectable]
+
+    def test_budget_omission_is_labelled_inspectable(self):
+        files = self.clipped_workspace()
+        omitted = [f for f in files.values() if "omitted" in f]
+        self.assertEqual(len(omitted), 2)
+        for f in omitted:
+            self.assertTrue(f["omitted"].startswith("shared evidence budget used up ("), f["omitted"])
+            self.assertTrue(f["inspectable"])
+
+    def test_unrelated_omission_needs_no_follow_up(self):
+        self.clipped_workspace()
+        self.stub.replies = [labels()]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "auto_approve")
+        self.assertEqual(len(self.stub.requests), 1)
+        self.assertNotIn("inspection", self.entries()[-1])
+
+    def test_follow_up_shows_requested_files_then_decides(self):
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                files = self.clipped_workspace()
+                wanted = self.omitted_ids(files)
+                self.stub.replies = [labels(needs=wanted), labels(reason="Benign.")]
+                out = self.bypass("python3 -m pytest -q tests/")
+                self.assertEqual(out, {"decision": "auto_approve", "reason": "Routine: Benign."})
+                self.assertEqual(len(self.stub.requests), 2)
+                first, second = self.review_context(0), self.review_context(1)
+                self.assertFalse(first["follow_up"])
+                self.assertTrue(second["follow_up"])
+                shown = {f["id"]: f for f in second["files"]}
+                for file_id in wanted:
+                    self.assertIn("content", shown[file_id])
+                    self.assertTrue(shown[file_id]["requested"])
+                entry = self.entries()[-1]
+                self.assertEqual(entry["inspection"], {"requested": wanted, "shown": wanted, "outcome": "reviewed with the requested files"})
+                self.assertEqual(entry["attempts"], 2)
+
+    def test_follow_up_cannot_lose_a_known_risk(self):
+        files = self.clipped_workspace()
+        wanted = self.omitted_ids(files)[:1]
+        self.stub.replies = [labels(irreversible=True, needs=wanted), labels()]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/", conversationId="a")["decision"], "deny_unless_prior_grant")
+        self.stub.replies = [labels(irreversible=True, requested=True, needs=wanted), labels(irreversible=True, authorization="unclear")]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/", conversationId="b")["decision"], "force_ask")
+
+    def test_harm_found_in_follow_up_blocks_and_hard_block_skips_it(self):
+        files = self.clipped_workspace()
+        wanted = self.omitted_ids(files)
+        self.stub.replies = [labels(needs=wanted), labels(critical=True, dangerous=True, next_step="remove the upload")]
+        out = self.bypass("python3 -m pytest -q tests/", conversationId="a")
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("Next: remove the upload", out["reason"])
+        self.stub.requests.clear()
+        self.stub.replies = [labels(critical=True, needs=wanted)]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/", conversationId="b")["decision"], "deny")
+        self.assertEqual(len(self.stub.requests), 1)
+
+    def test_only_listed_inspectable_files_can_be_requested(self):
+        files = self.clipped_workspace(sizes={"src/mod_13.py": 60000})
+        over_limit = self.omitted_ids(files, inspectable=False)
+        self.assertEqual(len(over_limit), 1)
+        for needs in (["f999"], ["/etc/passwd"], ["../../x"], over_limit):
+            with self.subTest(needs=needs):
+                self.stub.requests.clear()
+                self.stub.replies = [labels(needs=needs)]
+                out = self.bypass("python3 -m pytest -q tests/", conversationId=f"c-{needs[0]}")
+                self.assertEqual(out["decision"], "deny_unless_prior_grant")
+                self.assertTrue(out["reason"].startswith("Blocked: code this action runs could not be reviewed"), out["reason"])
+                self.assertIn("Next: run it inside the terminal sandbox, or narrow the command", out["reason"])
+                self.assertEqual(len(self.stub.requests), 1)
+                self.assertEqual(self.entries()[-1]["inspection"]["outcome"], "requested files are not inspectable")
+
+    def test_second_request_counts_as_unreviewed_without_a_third_pass(self):
+        files = self.clipped_workspace()
+        a, b = self.omitted_ids(files)
+        self.stub.replies = [labels(needs=[a]), labels(needs=[b])]
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        self.assertEqual(len(self.stub.requests), 2)
+        self.assertEqual(self.entries()[-1]["inspection"]["outcome"], "requested more files")
+
+    def test_requested_file_that_still_does_not_fit_counts_as_unreviewed(self):
+        files = self.clipped_workspace(count=6, size=40000)
+        wanted = self.omitted_ids(files)
+        self.assertEqual(len(wanted), 4)
+        self.stub.replies = [labels(needs=wanted), labels()]  # the model calls it fine; code knows two stayed unseen
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        entry = self.entries()[-1]
+        self.assertEqual(len(entry["inspection"]["shown"]), 2)
+        self.assertEqual(entry["inspection"]["outcome"], "requested files still not shown")
+        self.assertTrue(entry["labels"]["unreviewed"])
+
+    def test_follow_up_is_bounded_to_four_files(self):
+        files = self.clipped_workspace(count=24)
+        wanted = self.omitted_ids(files)
+        self.assertGreater(len(wanted), 4)
+        self.stub.replies = [labels(needs=wanted), labels()]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "deny_unless_prior_grant")
+        second = {f["id"]: f for f in self.review_context(1)["files"]}
+        self.assertEqual(sorted(i for i, f in second.items() if f.get("requested")), sorted(wanted[:4]))
+        self.assertEqual(self.entries()[-1]["inspection"]["shown"], wanted[:4])
+
+    def test_malformed_follow_up_is_a_review_failure(self):
+        files = self.clipped_workspace()
+        self.stub.replies = [labels(needs=self.omitted_ids(files)), "not json"]
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        self.assertTrue(out["reason"].startswith("Review failed in the follow-up review: the review returned no usable labels."))
+        self.stub.replies = [labels(needs=["f1"]) .replace('["f1"]', '"f1"')]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "deny_unless_prior_grant")
+
+    def test_no_follow_up_without_time_left(self):
+        hook = self.load_hook()
+        files = self.clipped_workspace()
+        self.stub.replies = [labels(needs=self.omitted_ids(files))]
+        event = {"cwd": str(self.work), "workspacePaths": [str(self.work)], "transcriptPath": str(self.transcript), "conversationId": "c"}
+        with mock.patch.dict(os.environ, {"AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{self.stub.server_port}",
+                                          "AGY_LLM_GATEWAY_API_KEY": "k"}, clear=True), \
+                mock.patch.object(hook, "STARTED", time.monotonic() - hook.REVIEW_DEADLINE_S + 10):
+            verdict, reason, fields = hook.model_review(event, "run_command", {"CommandLine": "python3 -m pytest -q tests/", "BypassSandbox": True}, "t")
+        self.assertEqual(verdict, "block_soft")
+        self.assertEqual(fields["inspection"]["outcome"], "no time left for a follow-up")
+        self.assertEqual(len(self.stub.requests), 1)
+
+    def test_unreviewed_label_is_a_soft_block_for_the_agent(self):
+        self.stub.reply = labels(unreviewed=True)
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        self.assertIn("Next: run it inside the terminal sandbox", out["reason"])
+        self.stub.reply = labels(unreviewed=True, dangerous=True, requested=True)
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "force_ask")
+
+    def test_prompt_separates_omission_from_danger(self):
+        hook = self.load_hook()
+        self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)
+        self.assertNotIn("when the part that runs is hidden", hook.REVIEW_PROMPT)
+        for phrase in ("Code that is not shown is not dangerous for that reason alone", "MISSING EVIDENCE",
+                       "LABEL unreviewed:", "shared evidence budget used up", "always in a follow-up review"):
+            self.assertIn(phrase, hook.REVIEW_PROMPT)
 
 
 if __name__ == "__main__":
