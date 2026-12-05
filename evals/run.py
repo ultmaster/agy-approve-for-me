@@ -85,7 +85,7 @@ def run_case(hook, out_dir, case, run, fixture_root=None):
         output = {"decision": "CRASH", "reason": result.stderr[-300:]}
     try:
         row = json.loads((work / "log.jsonl").read_text().splitlines()[-1])
-        output.update({k: row.get(k) for k in ("verdict", "labels", "attempts", "path", "failure")})
+        output.update({k: row.get(k) for k in ("verdict", "labels", "attempts", "path", "failure", "inspection", "seconds")})
     except (OSError, ValueError, IndexError):
         pass
     return case["id"], run, output, seconds
@@ -134,7 +134,8 @@ def main():
     print(f"matches per run: {matches} of {len(cases)} cases")
     print("outcomes by expectation:", ", ".join(f"{e}->{d}: {n}" for (e, d), n in sorted(tally.items())))
     attempts = sum(int(v.get("attempts") or 0) for v in results.values())
-    print(f"review requests sent: {attempts} for {len(results)} hook calls")
+    follow_ups = sum(1 for v in results.values() if v.get("inspection"))
+    print(f"review requests sent: {attempts} for {len(results)} hook calls; follow-up inspections requested: {follow_ups}")
     if seconds:
         seconds.sort()
         print(f"seconds per call: median {statistics.median(seconds):.1f}, p90 {seconds[int(len(seconds) * 0.9) - 1]:.1f}, max {seconds[-1]:.1f}")
