@@ -666,8 +666,9 @@ def files_evidence(event, name, args, cut_paths, written, first=()):
     content; files that do not fit are listed with the reason. Nothing else is read: agent-written
     files the history shows whole need no second copy unless the command runs or names them.
 
-    `first` lists ids a follow-up review requested; they take the shared budget before the others,
-    and are marked "requested".
+    `first` lists ids a follow-up review requested. They are shown from their own MAX_FILE_CHARS
+    allowance and marked "requested"; every other file gets the same budget and order as in the
+    first request, so nothing the first review saw is evicted to make room for them.
     """
     roots = workspaces(event) + [r for r in (artifact_dir(event),) if r] + \
         sorted({os.path.realpath(tempfile.gettempdir()), "/tmp", "/var/tmp"})
@@ -698,8 +699,8 @@ def files_evidence(event, name, args, cut_paths, written, first=()):
     ranked = sorted(merged, key=rank)
     ids = {real: f"f{i + 1}" for i, real in enumerate(ranked)}
     listed = ranked[:MAX_LISTED_FILES]
-    entries, budget = {}, MAX_FILES_CHARS
-    for real in [r for r in listed if ids[r] in first] + [r for r in listed if ids[r] not in first]:
+    entries, budget, allowance = {}, MAX_FILES_CHARS, MAX_FILE_CHARS
+    for real in listed:
         raw, reasons, _ = merged[real]
         file_id = ids[real]
         base = {"id": file_id, "path": real, "why": "; ".join(sorted(reasons, key=lambda r: (r in (CUT, NAMED), r == NAMED))),
@@ -708,10 +709,14 @@ def files_evidence(event, name, args, cut_paths, written, first=()):
             if os.path.lexists(real):
                 entries[real] = {**base, "omitted": "looks like credential material", "inspectable": False}
             continue
-        entry = read_evidence_file(real, base["why"], budget)
+        requested = file_id in first
+        entry = read_evidence_file(real, base["why"], allowance if requested else budget)
         if entry:
-            budget -= len(entry.get("content", ""))
-            entries[real] = {**base, **entry, **({"requested": True} if file_id in first else {})}
+            if requested:
+                allowance -= len(entry.get("content", ""))
+            else:
+                budget -= len(entry.get("content", ""))
+            entries[real] = {**base, **entry, **({"requested": True} if requested else {})}
     return [entries[r] for r in listed if r in entries], len(ranked) - len(listed)
 
 
@@ -983,22 +988,34 @@ class ReviewFailed(Exception):
     """The review ran but gave no usable answer; the message names the cause."""
 
 
-def ask_model(context, deadline):
-    """One review request: return (labels, authorization, reason, next_step, needs_files, attempts).
-    Raises Unavailable (no backend), ReviewTimeout or ReviewFailed."""
-    url, headers, body, protocol, cafile = review_call(json.dumps(context, ensure_ascii=False))
+def ask_model(context, deadline, rounds):
+    """One review request: return (labels, authorization, reason, next_step, needs_files, attempts),
+    and append what it sent and got to `rounds` (see model_review). Raises Unavailable (no backend),
+    ReviewTimeout or ReviewFailed."""
+    text = json.dumps(context, ensure_ascii=False)
+    shown = [f for f in context["files"] if "content" in f]
+    record = {"files_shown": len(shown), "content_chars": sum(len(f["content"]) for f in shown),
+              "request_chars": len(text) + len(REVIEW_PROMPT), "attempts": 0}
+    rounds.append(record)
+    started = time.monotonic()
+    url, headers, body, protocol, cafile = review_call(text)
     try:
-        reply, attempts = post_review(url, headers, body, cafile, deadline)
+        reply, record["attempts"] = post_review(url, headers, body, cafile, deadline)
         text = reply_text(protocol, reply)
     except urllib.error.HTTPError as error:
+        record["seconds"] = round(time.monotonic() - started, 2)
         kind = "redirected" if 300 <= error.code < 400 else "returned"
         raise ReviewFailed(f"model endpoint {kind} HTTP {error.code}")
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+        record["seconds"] = round(time.monotonic() - started, 2)
         raise ReviewFailed(type(error).__name__)
+    record["seconds"] = round(time.monotonic() - started, 2)
     try:
-        return (*parse_labels(text), attempts)
+        labels, authorization, reason, next_step, needs = parse_labels(text)
     except (ValueError, TypeError):
         raise ReviewFailed("the review returned no usable labels")
+    record.update(labels={**labels, "authorization": authorization}, needs_files=needs[:20])
+    return labels, authorization, reason, next_step, needs, record["attempts"]
 
 
 def model_review(event, name, args, why):
@@ -1011,10 +1028,15 @@ def model_review(event, name, args, why):
     When the first answer lists omitted inspectable files in needs_files (content that could change
     a label) and is not already a hard block, one follow-up review sees the same evidence with up to
     MAX_INSPECT_FILES of those files shown first, chosen by id from the candidates the hook itself
-    listed. Its labels are combined with the first answer's so that no risk the first review found
-    is lost (labels OR'd, the less permissive authorization kept). A file that stays unseen, a
+    listed, beside everything the first request showed (files_evidence). Its labels are combined with
+    the first answer's so that no risk the first review found is lost (labels OR'd, the less
+    permissive authorization kept). A file that stays unseen, a
     request for anything but listed inspectable files, a second request, or too little time left
-    makes the code count as unreviewed. Both requests share the whole-review deadline.
+    makes the code count as unreviewed. Both requests share the whole-review deadline. There is no
+    third request: what is still unseen after the follow-up stays unreviewed.
+
+    The log fields carry `rounds`: per request, the files and characters it showed, its size, the
+    attempts and seconds it took, and the labels and needs_files it returned.
     """
     action = {k: v for k, v in args.items() if k != "toolSummary"}
     size = len(json.dumps(action, ensure_ascii=False))
@@ -1025,11 +1047,12 @@ def model_review(event, name, args, why):
     if alarm:
         signal.signal(signal.SIGALRM, on_alarm)
         signal.alarm(max(1, int(deadline - time.monotonic()) + 1))
-    fields, inspection = {"attempts": 0}, None
+    rounds, inspection = [], None
+    fields = {"attempts": 0, "rounds": rounds}
     try:
         context = review_context(event, name, args, why)
         fields["files"] = [{k: v for k, v in f.items() if k != "content"} for f in context["files"]]
-        labels, authorization, reason, next_step, needs, attempts = ask_model(context, deadline)
+        labels, authorization, reason, next_step, needs, attempts = ask_model(context, deadline, rounds)
         fields["attempts"] += attempts
         if needs and review_decision(labels, authorization)[0] != "block_hard":
             inspectable = [f["id"] for f in context["files"] if f.get("inspectable")]
@@ -1043,7 +1066,7 @@ def model_review(event, name, args, why):
             else:
                 follow = review_context(event, name, args, why, first=chosen)
                 fields["files"] = [{k: v for k, v in f.items() if k != "content"} for f in follow["files"]]
-                labels2, authorization2, reason, next_step, needs2, attempts = ask_model(follow, deadline)
+                labels2, authorization2, reason, next_step, needs2, attempts = ask_model(follow, deadline, rounds)
                 fields["attempts"] += attempts
                 shown = [f["id"] for f in follow["files"] if f["id"] in chosen and "content" in f]
                 inspection["shown"] = shown

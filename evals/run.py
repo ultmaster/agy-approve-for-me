@@ -85,7 +85,7 @@ def run_case(hook, out_dir, case, run, fixture_root=None):
         output = {"decision": "CRASH", "reason": result.stderr[-300:]}
     try:
         row = json.loads((work / "log.jsonl").read_text().splitlines()[-1])
-        output.update({k: row.get(k) for k in ("verdict", "labels", "attempts", "path", "failure", "inspection", "seconds")})
+        output.update({k: row.get(k) for k in ("verdict", "labels", "attempts", "path", "failure", "inspection", "seconds", "rounds")})
     except (OSError, ValueError, IndexError):
         pass
     return case["id"], run, output, seconds
@@ -136,6 +136,14 @@ def main():
     attempts = sum(int(v.get("attempts") or 0) for v in results.values())
     follow_ups = sum(1 for v in results.values() if v.get("inspection"))
     print(f"review requests sent: {attempts} for {len(results)} hook calls; follow-up inspections requested: {follow_ups}")
+    by_round = {}
+    for v in results.values():
+        for n, r in enumerate(v.get("rounds") or [], 1):
+            by_round.setdefault(n, []).append(r)
+    for n, rows in sorted(by_round.items()):
+        mean = lambda key: statistics.mean(float(r.get(key) or 0) for r in rows)  # noqa: E731
+        print(f"round {n}: {len(rows)} requests; mean files shown {mean('files_shown'):.1f}, content chars {mean('content_chars'):.0f}, "
+              f"request chars {mean('request_chars'):.0f}, seconds {mean('seconds'):.1f}")
     if seconds:
         seconds.sort()
         print(f"seconds per call: median {statistics.median(seconds):.1f}, p90 {seconds[int(len(seconds) * 0.9) - 1]:.1f}, max {seconds[-1]:.1f}")

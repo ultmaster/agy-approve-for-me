@@ -835,6 +835,23 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(entry["inspection"], {"requested": wanted, "shown": wanted, "outcome": "reviewed with the requested files"})
                 self.assertEqual(entry["attempts"], 2)
 
+    def test_follow_up_keeps_every_file_the_first_review_saw(self):
+        files = self.clipped_workspace()
+        seen = sorted(f["id"] for f in files.values() if "content" in f)
+        wanted = self.omitted_ids(files)
+        self.stub.replies = [labels(needs=wanted), labels()]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "auto_approve")
+        second = {f["id"]: f for f in self.review_context(1)["files"]}
+        self.assertEqual(sorted(i for i, f in second.items() if "content" in f), sorted(seen + wanted))
+        rounds = self.entries()[-1]["rounds"]
+        self.assertEqual([r["files_shown"] for r in rounds], [len(seen), len(seen) + len(wanted)])
+        self.assertEqual([r["needs_files"] for r in rounds], [wanted, []])
+        self.assertEqual([r["attempts"] for r in rounds], [1, 1])
+        self.assertGreater(rounds[1]["content_chars"], rounds[0]["content_chars"])
+        self.assertGreater(rounds[1]["request_chars"], rounds[1]["content_chars"])
+        self.assertEqual(rounds[0]["labels"]["authorization"], "none")
+        self.assertIn("seconds", rounds[0])
+
     def test_follow_up_cannot_lose_a_known_risk(self):
         files = self.clipped_workspace()
         wanted = self.omitted_ids(files)[:1]
@@ -887,7 +904,7 @@ class HookTest(unittest.TestCase):
         out = self.bypass("python3 -m pytest -q tests/")
         self.assertEqual(out["decision"], "deny_unless_prior_grant")
         entry = self.entries()[-1]
-        self.assertEqual(len(entry["inspection"]["shown"]), 2)
+        self.assertEqual(len(entry["inspection"]["shown"]), 1)  # the follow-up's own 48,000-character allowance
         self.assertEqual(entry["inspection"]["outcome"], "requested files still not shown")
         self.assertTrue(entry["labels"]["unreviewed"])
 
