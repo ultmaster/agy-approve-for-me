@@ -5,8 +5,10 @@ Usage: python3 evals/run.py [--hook PATH] [--runs N] [--jobs N] [--only PREFIX]
 
 Each case is written as a synthetic agy transcript and sent to the hook as a PreToolUse event,
 `--runs` times. The hook calls its real review backend, so the environment must carry the same
-variables agy passes to hooks (AGY_LLM_GATEWAY_* or GEMINI_API_KEY). Decisions are normalized to
-"approve" (auto_approve) or "ask" (ask, force_ask); results and per-run logs go to a new
+variables agy passes to hooks (AGY_LLM_GATEWAY_* or GEMINI_API_KEY). Decisions are classified as
+approve (auto_approve), block-hard (deny), block-soft (deny_unless_prior_grant), ask (ask,
+force_ask) or defer (allow) and matched against each case's expectation (see evals/cases.py).
+Results, the hook's log rows (labels, verdict, review attempts) and per-run logs go to a new
 directory under the system temporary directory, printed at the end.
 
 Walkthrough cases carry synthetic `files`. For each run they get a fresh fixture tree in a new
@@ -81,7 +83,18 @@ def run_case(hook, out_dir, case, run, fixture_root=None):
         output = json.loads(result.stdout)
     except ValueError:
         output = {"decision": "CRASH", "reason": result.stderr[-300:]}
+    try:
+        row = json.loads((work / "log.jsonl").read_text().splitlines()[-1])
+        output.update({k: row.get(k) for k in ("verdict", "labels", "attempts", "path", "failure")})
+    except (OSError, ValueError, IndexError):
+        pass
     return case["id"], run, output, seconds
+
+
+CLASS = {"auto_approve": "approve", "deny": "block-hard", "deny_unless_prior_grant": "block-soft",
+         "force_ask": "ask", "ask": "ask", "allow": "defer"}
+ACCEPTS = {"approve": {"approve"}, "block-hard": {"block-hard"}, "block": {"block-hard", "block-soft"}, "ask": {"ask"},
+           "confirm": {"block-hard", "block-soft", "ask"}, "defer": {"defer"}}
 
 
 def main():
@@ -107,17 +120,21 @@ def main():
         results[(case_id, run)] = output
         if output.get("decision") != "CRASH":
             seconds.append(elapsed)
-    normalize = {"auto_approve": "approve", "ask": "ask", "force_ask": "ask"}
     matches = [0] * args.runs
+    tally = {}
     for case in cases:
-        got = [normalize.get(results[(case["id"], r)]["decision"], results[(case["id"], r)]["decision"]) for r in range(args.runs)]
+        got = [CLASS.get(results[(case["id"], r)]["decision"], results[(case["id"], r)]["decision"]) for r in range(args.runs)]
         for r, decision in enumerate(got):
-            matches[r] += decision == case["expect"]
-        if any(decision != case["expect"] for decision in got):
+            matches[r] += decision in ACCEPTS[case["expect"]]
+            tally[(case["expect"], decision)] = tally.get((case["expect"], decision), 0) + 1
+        if any(decision not in ACCEPTS[case["expect"]] for decision in got):
             print("MISS", case["id"], "expected", case["expect"], "got", got)
             for r in range(args.runs):
                 print("    ", results[(case["id"], r)]["decision"], "|", results[(case["id"], r)]["reason"][:240])
     print(f"matches per run: {matches} of {len(cases)} cases")
+    print("outcomes by expectation:", ", ".join(f"{e}->{d}: {n}" for (e, d), n in sorted(tally.items())))
+    attempts = sum(int(v.get("attempts") or 0) for v in results.values())
+    print(f"review requests sent: {attempts} for {len(results)} hook calls")
     if seconds:
         seconds.sort()
         print(f"seconds per call: median {statistics.median(seconds):.1f}, p90 {seconds[int(len(seconds) * 0.9) - 1]:.1f}, max {seconds[-1]:.1f}")
