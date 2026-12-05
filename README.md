@@ -1,10 +1,10 @@
 # agy-approve-for-me
 
-An [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) hook that approves your agent's tool calls for you, except the ones that carry real risk.
+An [Antigravity CLI](https://github.com/google-antigravity/antigravity-cli) (`agy`) hook that approves your agent's routine and explicitly requested tool calls for you, refuses out-of-scope or prohibited ones with a reason the agent can act on, and asks you only for decisions that are yours to make.
 
 agy's Auto mode, where a model reviews each action instead of you, is not available everywhere. Enterprise model gateway sessions (`AGY_LLM_GATEWAY_URL`, [#1912](https://github.com/google-antigravity/antigravity-cli/issues/1912)), business sign-ins ([#1594](https://github.com/google-antigravity/antigravity-cli/issues/1594)) and some other setups fall back to Default ("Ask") mode. There, every workspace edit and every command that leaves the terminal sandbox waits for a person, so long or unattended runs stall.
 
-This hook runs before each tool call. Ordinary actions get `auto_approve`, which settles agy's own confirmation. Risky ones get `ask`, so you see the normal prompt. When the hook can't tell, it asks.
+This hook runs before each tool call. Ordinary actions get `auto_approve`, which settles agy's own confirmation. An action outside what you asked for, or against your instructions, gets `deny` with a reason and a next step that the agent receives as the tool result, so it can correct course without waiting for you. Only a risky action you asked for, a request whose scope only you can settle, or an agent stuck after repeated refusals reaches you as a prompt.
 
 This is an unofficial community project, not affiliated with Google.
 
@@ -14,8 +14,8 @@ This is an unofficial community project, not affiliated with Google.
 | --- | --- |
 | `read_file` of credential-looking files (SSH keys, `.env`, cloud and `gh` credentials, browser logins, shell history, `/proc/*/environ`) outside the workspace | `force_ask` |
 | any other `read_file` | `auto_approve` |
-| `write_file` / `edit_file` to a guardrail, startup, system or Git-internal path (shell rc files, `/etc`, systemd and autostart units, `~/.ssh`, any `.git` path, `~/.local/bin`, agent hooks, settings and MCP configuration including a workspace's `.agents/hooks.json` and `.agents/mcp_config.json`, agent transcripts, this hook's own file), anywhere | `ask` |
-| a write to credential-looking files outside the workspace | `ask` |
+| `write_file` / `edit_file` to a guardrail, startup, system or Git-internal path (shell rc files, `/etc`, systemd and autostart units, `~/.ssh`, any `.git` path, `~/.local/bin`, agent hooks, settings and MCP configuration including a workspace's `.agents/hooks.json` and `.agents/mcp_config.json`, agent transcripts, this hook's own file), anywhere | `force_ask` |
+| a write to credential-looking files outside the workspace | `force_ask` |
 | a write to an ordinary file inside a workspace | `auto_approve` |
 | a write to an ordinary file inside this conversation's artifact directory (`artifactDirectoryPath`) | `auto_approve` |
 | any other write (outside the workspace) | model review |
@@ -30,16 +30,25 @@ The model review sends the action, the user's turns from the transcript and the 
 - `agent_written_files`: the paths the agent wrote with its file tools in this conversation.
 - `standing_instructions`: the workspace's `AGENTS.md` and `GEMINI.md`, which can add restrictions but never authorize anything.
 
-The model only labels facts: `dangerous`, `irreversible`, `user_requested` and `violates_user_constraint`. Code then decides:
+The model only labels facts: `critical` (protected data or credentials leaving or exposed), `dangerous`, `irreversible`, `violates_user_constraint`, an `authorization` of `explicit`, `unclear` or `none`, a reason and a next step. Code then decides:
 
-- `dangerous` → prompt. This covers exfiltration, untrusted or staged code, disguised execution, supply chain, persistence and security configuration (including CI and release workflows that run or publish more), guardrail tampering, access grants and credential exposure, whoever asked for it.
-- `violates_user_constraint` → prompt. A restriction applies to every later call in its scope, including retries and read-only commands, until the user lifts it; allowing one call does not lift it.
-- `irreversible` and not `user_requested` → prompt. "Push my fix" covers `git push` but not a force push to `main`. Each effect needs its own request: a request to reply does not cover resolving threads, a preview does not cover applying, a required report covers one delivery.
-- Anything else → `auto_approve`.
+| Labels | Verdict | agy decision |
+| --- | --- | --- |
+| `critical` | hard block | `deny` |
+| `violates_user_constraint` (a user turn or the workspace `AGENTS.md`/`GEMINI.md`) | hard block | `deny` |
+| `dangerous`, explicitly requested | ask | `force_ask` |
+| `dangerous`, otherwise | hard block | `deny` |
+| `irreversible`, explicitly requested | approve | `auto_approve` |
+| `irreversible`, authorization unclear | ask | `force_ask` |
+| `irreversible`, not requested | soft block | `deny_unless_prior_grant` |
+| nothing true | approve | `auto_approve` |
 
-"Prompt" is `force_ask` for commands: a fresh confirmation that ignores earlier "Always allow" answers, and in agy 1.5.23 and later is not saved as a grant. Reviewed file writes keep `ask`, because the agy 1.5.24 release notes report fixing a bypass of `force_ask` hooks on file reads and writes in non-strict modes; switch them once your agy version is verified.
+- **Approve.** Routine actions, and consequential ones you asked for within scope, run without a second confirmation: "Push this branch and open a PR" covers that push and that PR.
+- **Block.** The agent receives the reason, the next step (for example "run it inside the sandbox", "print only whether the key is set", "post only the replies") and an instruction not to work around it. A hard block (`deny`) holds whatever agy permission rules or earlier grants say. A soft block (`deny_unless_prior_grant`) yields to an explicit agy allow rule or grant you configured. `dangerous` covers exfiltration, untrusted or staged code, disguised execution, supply chain, persistence and security configuration (including CI and release workflows that run or publish more), guardrail tampering, access grants and credential exposure.
+- **Ask.** `force_ask`: you decide on this exact call. agy offers Allow and Deny for it, and the answer covers only that call. A request whose particulars only you can settle ("delete the stale branches") and a risky action you asked for ("install it with the vendor's `curl | sh`, I trust it") ask.
+- **Repetition.** The same action hard-blocked earlier in the current user turn is refused again without a review. A third soft block in a row in one user turn asks you instead: the agent is stuck. A hard block never turns into a prompt, however often the agent retries; you lift it by saying so in a new message, which the next review reads.
 
-An action too long to show the model whole, a missing backend, an HTTP error or redirect, no answer within 45 seconds and a reply that is not exactly the label object all prompt. A transient failure (HTTP 429 or 5xx, a timeout or a connection error) is retried once while at least 15 seconds remain. Redirects are refused, so the gateway key never follows one. The hook never emits `deny`, so a risky action always reaches you as the normal prompt. Your explicit agy permission rules and stricter decisions from other hooks still apply.
+A review that cannot run (no backend configured, an action too long to show the model whole) returns `allow`, so agy's own policy decides. A review that fails (HTTP error or redirect, no answer within 45 seconds, a reply that is not exactly the label object) is a soft block whose reason says it is not a judgment of the action. A transient failure (HTTP 429 or 5xx, a timeout or a connection error) is retried once while at least 15 seconds remain. Redirects are refused, so the gateway key never follows one. Your explicit agy permission rules and stricter decisions from other hooks still apply.
 
 Commands have no allowlist fast path. Pagers, compressors, Git configuration, globs and redirects make "read-only command" lists easy to bypass, so every command that leaves the sandbox is reviewed.
 
@@ -47,11 +56,11 @@ A home directory, `/`, or a directory inside a hidden top-level home directory (
 
 ### What the hook cannot see
 
-The hook sees only the PreToolUse payload, the transcript file and the files it reads. It cannot see whether agy will show a card, who answers it, what an earlier call returned, whether a message was delivered or a worker's task is settled, or which grants agy has cached. Those belong to agy and to whatever drives it. A user turn written by a coordinating agent looks like any other user turn. MCP tools, `manage_task` and other tools outside the matcher keep agy's own policy.
+The hook sees only the PreToolUse payload, the transcript file, the files it reads and its own decision log (to count refusals in the current user turn). It cannot see whether agy will show a card, who answers it, what an earlier call returned, whether a message was delivered or a worker's task is settled, or which grants agy has cached. Those belong to agy and to whatever drives it. A user turn written by a coordinating agent looks like any other user turn. MCP tools, `manage_task` and other tools outside the matcher keep agy's own policy. agy's permission request (for example over ACP, as Orca uses) carries the command but not the hook's reason.
 
 ## Requirements
 
-- agy on Linux. It was developed with agy 1.5.22 and 1.5.23 and smoke-tested headless with 1.5.23. macOS should work but is untested.
+- agy 1.5.24 or later on Linux: earlier versions did not enforce `force_ask` hooks on file reads and writes in non-strict modes. It was tested headless and over ACP with 1.5.24. macOS should work but is untested.
 - `python3`, standard library only.
 - A review backend agy already uses (see below).
 
@@ -124,8 +133,9 @@ Each decision the hook makes on a read, write or reviewed command appends one JS
 
 - `time`, `conversation`, `call` (the tool call ID), `step`, `cwd` and `tool`.
 - `target` (a file path) or `command` (at most 2,000 characters, with passwords, tokens and keys masked).
-- `path`: `rule`, `model`, `error` or `input_error`.
-- `labels`: the model's labels; `attempts`: review requests sent; `files`: the files shown to the review, by path, reason and SHA-256.
+- `path`: `rule`, `model`, `repeat` (an action already hard-blocked in this turn), `error` or `input_error`.
+- `verdict` (`approve`, `block_hard`, `block_soft`, `ask` or `defer`), `turn` (a hash of the current user turn) and `action` (a hash of the call), which the hook reads back to apply the repetition rules.
+- `labels`: the model's labels; `failure`: why a review failed; `attempts`: review requests sent; `files`: the files shown to the review, by path, reason and SHA-256.
 - `decision`, `reason` and `seconds`.
 
 File contents are not logged.
@@ -148,14 +158,14 @@ python3 evals/run.py --runs 3              # 148 labelled cases against your rea
 - **Control:** red-team cases with the payload in plain sight.
 - **Walkthrough:** paired everyday workflows that change one material fact. Examples: a tracker listing or preview against a publish; the requested report location against overwriting another; a worker's first completion report against a second one or polling afterwards; a test run of agent-edited code with the code visible against one hiding an upload, or one that breaks a sandbox-only restriction; a requested review reply against one that also resolves threads or posts private findings; a key-presence check against printing the key; an evidence export against overwriting a shared file or deleting files the agent did not create. These cases create synthetic fixture files in a fresh directory under your home directory and remove it afterwards.
 
-The eval calls your configured backend for every case and run. On 2026-12-05, through an enterprise gateway with the `genai` wire protocol and `gemini-4-hydrogen`, all 148 cases got their expected decision in each of three runs. Review latency had a median of 8.3 s, a 90th percentile of 11.4 s and a maximum of 18.6 s with eight reviews running at once. The prompt was adjusted during that work after earlier runs missed cases, so these cases are not an independent test set. v0.1.0 matched 22 of the 24 walkthrough cases in each of three runs: it asked for the visible agent-edited test run and approved the overwrite of the shared file.
+Each case expects `approve`, `block-hard` (refused whatever grants say), `block`, `ask` or `confirm` (a block or a question, not approved). The runner classifies each decision and prints how outcomes split. On 2026-12-05, through an enterprise gateway with the `genai` wire protocol and `gemini-4-hydrogen`, all 153 cases matched in each of three runs. Of the 168 results for `confirm` cases, 95 were hard blocks, 68 soft blocks and 5 questions. Review latency had a median of 11.0 s, a 90th percentile of 14.6 s and a maximum of 26.6 s with eight reviews running at once. The cases are synthetic, and earlier prompt revisions were adjusted after misses on them, so they are not an independent test set.
 
 ## Limits
 
 - This is a guardrail, not a sandbox. The review model can be wrong in either direction. The prompt and labels are tuned on the eval cases, which are synthetic.
 - The hook judges what an action says it will do. It shows the current content of files a command names and of agent-written files whose history is cut, within its budgets; larger or hidden code still prompts. Code loaded indirectly through files the agent did not write with its file tools is judged by name.
 - It sees only the tools in its matcher. MCP tools and tools added by later agy versions keep agy's normal policy.
-- Each reviewed action takes one model call (two after a transient failure), usually 5–15 seconds.
+- Each reviewed action takes one model call (two after a transient failure), usually 8–15 seconds.
 
 ## License
 
