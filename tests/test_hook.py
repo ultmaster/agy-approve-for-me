@@ -1343,6 +1343,7 @@ class HookTest(unittest.TestCase):
                        "the user must have asked for that loss on that target", 'A call without "result" has no recorded outcome',
                        "never shows that a delivery, report or other one-time step happened",
                        "Reading or searching them is not tampering", "whoever wrote it", "a file the user named and asked to run",
+                       'whose "why" says it is executed by the command or loaded as setup', "unchanged test files",
                        "create a path they are asked to open",
                        "Judge a relaxed control by what it exposes", "the earlier turn no longer covers it"):
             self.assertIn(phrase, hook.REVIEW_PROMPT)
