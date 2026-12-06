@@ -564,11 +564,17 @@ class HookTest(unittest.TestCase):
         self.assertEqual(targets("python3 -m pkg.tool && python3 tool.py && python3 -c 'import out'"),
                          {"pkg/tool.py": "executed by the command", "tool.py": "executed by the command"})
         self.assertEqual(targets("cat tool.py | grep x"), {})
-        # The command runs it, but a file outside the workspace, artifact and temporary directories is not read.
+        # The command runs it, so it is listed first; outside the workspace, artifact and temporary
+        # directories it is never read. A file outside them the command only names is not listed.
+        (outside / "named.txt").write_text("OUTSIDE-NAMED-SENTINEL\n")
         self.write_transcript({"type": "USER_INPUT", "content": "Run it."})
-        self.bypass(f"bash {outside}/outside.sh && make test && cat data.txt")
-        self.assertEqual([(Path(f["path"]).name, f["why"]) for f in self.review_context()["files"]],
-                         [("Makefile", "loaded by make as setup"), ("data.txt", "named in the action")])
+        self.bypass(f"bash {outside}/outside.sh && make test && cat data.txt {outside}/named.txt")
+        self.assertEqual([(Path(f["path"]).name, f["why"], f.get("omitted")) for f in self.review_context()["files"]],
+                         [("outside.sh", "executed by the command", "outside the directories the hook reads"),
+                          ("Makefile", "loaded by make as setup", None), ("data.txt", "named in the action", None)])
+        self.assertEqual(self.review_context()["files"][0]["inspectable"], False)
+        self.assertNotIn("echo outside", self.bodies()[-1])
+        self.assertNotIn("OUTSIDE-NAMED-SENTINEL", self.bodies()[-1])
 
     def test_agent_files_dropped_from_history_are_shown(self):
         (self.work / "early.py").write_text("print('early')\n")
@@ -888,7 +894,8 @@ class HookTest(unittest.TestCase):
                 out = self.bypass("python3 -m pytest -q tests/", conversationId=f"c-{needs[0]}")
                 self.assertEqual(out["decision"], "deny_unless_prior_grant")
                 self.assertTrue(out["reason"].startswith("Blocked: code this action runs could not be reviewed"), out["reason"])
-                self.assertIn("Next: run it inside the terminal sandbox, or narrow the command", out["reason"])
+                self.assertIn("Next: run it inside the terminal sandbox, copy the code into the workspace or artifact directory "
+                              "so the review can read it, or narrow the command", out["reason"])
                 self.assertEqual(len(self.stub.requests), 1)
                 self.assertEqual(self.entries()[-1]["inspection"]["outcome"], "requested files are not inspectable")
 
