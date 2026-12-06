@@ -1053,6 +1053,92 @@ class HookTest(unittest.TestCase):
         self.assertIn(str(self.transcript), opened)
         self.assertNotIn(str(target), opened)
 
+    def test_instruction_files_are_read_only_inside_their_workspace(self):
+        outside = self.outside_dir() / "AGENTS.md"
+        outside.write_text("OUTSIDE-SENTINEL-AGENTS: never push.\n")
+        (self.work / "docs").mkdir()
+        (self.work / "docs/gemini.md").write_text("Keep tests in the sandbox.\n")
+        (self.work / "AGENTS.md").symlink_to(outside)
+        (self.work / "GEMINI.md").symlink_to("docs/gemini.md")  # inside the workspace: still read
+        self.bypass("ls")
+        self.assertEqual(self.review_context()["standing_instructions"], [
+            {"path": str(self.work / "AGENTS.md"), "omitted": "points outside its workspace; its restrictions are unknown"},
+            {"path": str(self.work / "GEMINI.md"), "content": "Keep tests in the sandbox.\n"}])
+        self.assertNotIn("OUTSIDE-SENTINEL-AGENTS", self.bodies()[0])
+        self.assertNotIn("OUTSIDE-SENTINEL-AGENTS", self.log.read_text())
+        (self.work / "AGENTS.md").unlink()
+        os.mkfifo(self.work / "AGENTS.md")  # opened without blocking, then refused
+        self.bypass("ls")
+        self.assertEqual(self.review_context()["standing_instructions"][0],
+                         {"path": str(self.work / "AGENTS.md"), "omitted": "not a regular file; its restrictions are unknown"})
+
+    def read_spy(self, hook):
+        """Patch os.read in process and collect every chunk actually read."""
+        chunks, real_read = [], os.read
+
+        def spy(fd, n):
+            chunk = real_read(fd, n)
+            chunks.append(chunk)
+            return chunk
+        return mock.patch.object(hook.os, "read", spy), chunks
+
+    def test_reads_use_the_object_opened_inside_the_root_and_stay_bounded(self):
+        hook = self.load_hook()
+        root = os.path.realpath(self.work)
+        outside = self.outside_dir()
+        (outside / "mod.py").write_text("OUTSIDE-SENTINEL-OPEN = 1\n")
+        (self.work / "pkg").mkdir()
+        (self.work / "pkg/mod.py").write_text("x = 1\n")
+        target = os.path.join(root, "pkg/mod.py")
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["content"], "x = 1\n")
+            # A directory swapped for a symlink after the path was resolved and checked.
+            (self.work / "pkg").rename(self.work / "pkg.old")
+            (self.work / "pkg").symlink_to(outside)
+            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["omitted"], "unreadable")
+            # The file itself swapped for a symlink.
+            (self.work / "pkg").unlink()
+            (self.work / "pkg.old").rename(self.work / "pkg")
+            (self.work / "pkg/mod.py").unlink()
+            (self.work / "pkg/mod.py").symlink_to(outside / "mod.py")
+            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["omitted"], "unreadable")
+            # A path under no root is refused before anything is opened.
+            self.assertEqual(hook.read_evidence_file([root], str(outside / "mod.py"), "w", 96000)["omitted"],
+                             "outside the directories the hook reads")
+        self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
+        # A large file is read only up to the per-file limit plus one byte.
+        (self.work / "big.txt").write_bytes(b"a" * 1_000_000)
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            entry = hook.read_evidence_file([root], os.path.join(root, "big.txt"), "w", 96000)
+        self.assertTrue(entry["omitted"].startswith("larger than the 48000-character per-file limit"), entry)
+        self.assertEqual(sum(map(len, chunks)), hook.MAX_FILE_CHARS * 4 + 1)
+
+    def test_follow_up_and_instruction_reads_share_the_confined_bounded_reader(self):
+        hook = self.load_hook()
+        root = os.path.realpath(self.work)
+        outside = self.outside_dir()
+        (outside / "m.py").write_text("OUTSIDE-SENTINEL-FOLLOW = 1\n")
+        (self.work / "lib").mkdir()
+        (self.work / "lib/m.py").write_text("y = 2\n")
+        first = {"id": "f1", **hook.read_evidence_file([root], os.path.join(root, "lib/m.py"), "w", 0)}
+        self.assertTrue(first["inspectable"])
+        (self.work / "lib").rename(self.work / "lib.old")
+        (self.work / "lib").symlink_to(outside)
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            second = hook.follow_up_files([root], [first], ["f1"])
+        self.assertEqual(second[0]["omitted"], "changed since the first review")
+        self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
+        (self.work / "AGENTS.md").write_bytes(b"# rules\n" + b"r" * 1_000_000)
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            parts = hook.standing_instructions({"workspacePaths": [str(self.work)]})
+        self.assertEqual(sum(map(len, chunks)), hook.MAX_STANDING_CHARS * 4 + 1)
+        self.assertIn("...[truncated]...", parts[0]["content"])
+        self.assertLessEqual(len(parts[0]["content"]), hook.MAX_STANDING_CHARS + 40)
+
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()
         self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)
