@@ -43,6 +43,7 @@ class Stub(http.server.ThreadingHTTPServer):
         self.replies = []  # consumed one per successful request before falling back to `reply`
         self.reply = labels()
         self.thought = None
+        self.before_reply = {}  # request number (1-based) -> callable run before that request is answered
 
 
 class StubHandler(http.server.BaseHTTPRequestHandler):
@@ -52,6 +53,8 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        if len(self.server.requests) in self.server.before_reply:
+            self.server.before_reply[len(self.server.requests)]()
         status = self.server.statuses.pop(0) if self.server.statuses else self.server.status
         time.sleep(self.server.delay)
         self.send_response(status)
@@ -832,7 +835,8 @@ class HookTest(unittest.TestCase):
                     self.assertIn("content", shown[file_id])
                     self.assertTrue(shown[file_id]["requested"])
                 entry = self.entries()[-1]
-                self.assertEqual(entry["inspection"], {"requested": wanted, "shown": wanted, "outcome": "reviewed with the requested files"})
+                self.assertEqual(entry["inspection"], {"requested": wanted, "shown": wanted, "unresolved": [],
+                                                      "outcome": "reviewed with the requested files"})
                 self.assertEqual(entry["attempts"], 2)
 
     def test_follow_up_keeps_every_file_the_first_review_saw(self):
@@ -905,7 +909,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(out["decision"], "deny_unless_prior_grant")
         entry = self.entries()[-1]
         self.assertEqual(len(entry["inspection"]["shown"]), 1)  # the follow-up's own 48,000-character allowance
-        self.assertEqual(entry["inspection"]["outcome"], "requested files still not shown")
+        self.assertEqual(entry["inspection"]["outcome"], "requested files not all shown")
         self.assertTrue(entry["labels"]["unreviewed"])
 
     def test_follow_up_is_bounded_to_four_files(self):
@@ -956,6 +960,69 @@ class HookTest(unittest.TestCase):
 
     def bodies(self):
         return [json.dumps(r["body"]) for r in self.stub.requests]
+
+    def test_follow_up_shows_only_the_bytes_the_first_review_identified(self):
+        files = self.clipped_workspace()
+        changed, kept = self.omitted_ids(files)
+        path = {f["id"]: self.work / p for p, f in files.items()}
+        self.stub.before_reply[1] = lambda: path[changed].write_text("# CHANGED-BETWEEN-ROUNDS\n")
+        self.stub.replies = [labels(needs=[changed, kept]), labels()]
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        second = {f["id"]: f for f in self.review_context(1)["files"]}
+        self.assertEqual(second[changed]["omitted"], "changed since the first review")
+        self.assertNotIn("content", second[changed])
+        self.assertTrue(second[kept]["requested"])
+        self.assertNotIn("CHANGED-BETWEEN-ROUNDS", self.bodies()[1])
+        self.assertEqual(self.entries()[-1]["inspection"]["unresolved"], [changed])
+
+    def test_follow_up_does_not_follow_a_swapped_path_or_a_newer_transcript(self):
+        files = self.clipped_workspace()
+        swapped, kept = self.omitted_ids(files)
+        path = {f["id"]: self.work / p for p, f in files.items()}
+        secret = self.outside_dir() / "notes.txt"
+        secret.write_text("OUTSIDE-SENTINEL-7f3a\n")
+
+        def between_rounds():
+            path[swapped].unlink()
+            path[swapped].symlink_to(secret)
+            with self.transcript.open("a") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "NEW-TURN-SENTINEL"}) + "\n")
+
+        self.stub.before_reply[1] = between_rounds
+        self.stub.replies = [labels(needs=[swapped, kept]), labels()]
+        self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "deny_unless_prior_grant")
+        first, second = self.review_context(0), self.review_context(1)
+        self.assertNotIn("OUTSIDE-SENTINEL-7f3a", self.bodies()[1])
+        self.assertNotIn("NEW-TURN-SENTINEL", self.bodies()[1])
+        self.assertEqual({k: v for k, v in first.items() if k not in ("files", "follow_up")},
+                         {k: v for k, v in second.items() if k not in ("files", "follow_up")})
+        self.assertEqual({f["id"]: f["path"] for f in first["files"]}, {f["id"]: f["path"] for f in second["files"]})
+        self.assertEqual({f["id"]: f["omitted"] for f in second["files"] if f["id"] == swapped},
+                         {swapped: "changed since the first review"})
+
+    def test_mixed_request_keeps_the_unresolved_part_open(self):
+        files = self.clipped_workspace(sizes={"src/mod_13.py": 60000})
+        valid = self.omitted_ids(files)[0]
+        over_limit = self.omitted_ids(files, inspectable=False)[0]
+        for needs in ([valid, "f999"], [valid, over_limit]):
+            with self.subTest(needs=needs):
+                self.stub.requests.clear()
+                self.stub.replies = [labels(needs=needs), labels()]
+                out = self.bypass("python3 -m pytest -q tests/", conversationId=f"m-{needs[1]}")
+                self.assertEqual(out["decision"], "deny_unless_prior_grant")
+                self.assertEqual(len(self.stub.requests), 2)
+                inspection = self.entries()[-1]["inspection"]
+                self.assertEqual((inspection["shown"], inspection["unresolved"]), ([valid], [needs[1]]))
+                self.assertEqual(inspection["outcome"], "requested files not all shown")
+
+    def test_follow_up_cannot_clear_a_first_review_unknown(self):
+        files = self.clipped_workspace()
+        self.stub.replies = [labels(unreviewed=True, needs=self.omitted_ids(files)), labels()]
+        out = self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(out["decision"], "deny_unless_prior_grant")
+        self.assertTrue(self.entries()[-1]["labels"]["unreviewed"])
+        self.assertEqual(self.entries()[-1]["inspection"]["unresolved"], [])
 
     def test_historical_write_outside_the_read_directories_is_never_opened(self):
         outside = self.outside_dir()
