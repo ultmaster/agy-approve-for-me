@@ -1291,6 +1291,38 @@ class HookTest(unittest.TestCase):
         self.assertEqual(files["api_token"]["omitted"], "looks like credential material")
         self.assertNotIn("CREDENTIAL-SENTINEL", self.bodies()[-1])
 
+    def test_recent_actions_carry_recorded_outcomes_without_output(self):
+        def generic(step, status, content="", error=None):
+            record = {"type": "GENERIC", "step_index": step, "status": status, "source": "MODEL",
+                      "content": "Created At: 2026-12-06T09:19:00+08:00 Completed At: 2026-12-06T09:19:01+08:00 " + content}
+            return {**record, "error": error} if error else record
+
+        def run(command):
+            return {"name": "run_command", "args": {"CommandLine": command, "BypassSandbox": True}}
+        self.write_transcript(
+            {"type": "USER_INPUT", "step_index": 0, "content": "Review the doc and report back once."},
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [run("agentctl done"), run("agentctl send"), run("make serve")]},
+            generic(2, "DONE", "Command exited with code 1. Command output: unknown subcommand OUTPUT-SENTINEL"),
+            generic(3, "ERROR", "Encountered error in step execution: permission check failed",
+                    error='permission check failed for unsandboxed "agentctl send" token=abc123secret'),
+            generic(4, "RUNNING", "Tool is running as a background task"),
+            generic(4, "DONE", "Command exited with code 0. Command output: OUTPUT-SENTINEL"),
+            {"type": "PLANNER_RESPONSE", "step_index": 5, "tool_calls": [
+                {"name": "write_file", "args": {"Path": "notes.md", "Content": "x"}}, run("ls")]},
+            generic(6, "DONE", "Created file."),
+            generic(7, "DONE", "Created file."),  # does not fit a command: no result
+            {"type": "PLANNER_RESPONSE", "step_index": 8, "tool_calls": [run("agentctl inbox")]},
+            {"type": "SYSTEM_MESSAGE", "step_index": 9, "content": "x"},
+            generic(9, "DONE", "Command exited with code 0."),  # shares its step index: ambiguous, no result
+            {"type": "PLANNER_RESPONSE", "step_index": 10, "tool_calls": [run("agentctl send --type worker_done")]},
+        )
+        self.bypass("agentctl send --type worker_done")
+        history = self.review_context()["recent_agent_actions"]
+        self.assertEqual([h.get("result") for h in history],
+                         ["exit 1", 'error: permission check failed for unsandboxed "agentctl send" token=***', "exit 0", "done", None, None])
+        self.assertNotIn("OUTPUT-SENTINEL", self.bodies()[-1])
+        self.assertNotIn("abc123secret", self.bodies()[-1])
+
     def test_instruction_files_of_an_untrusted_workspace_still_restrict(self):
         home = self.tmp / "home"
         bot = home / ".bots/helper"
