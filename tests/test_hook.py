@@ -1140,6 +1140,21 @@ class HookTest(unittest.TestCase):
         self.assertIn("...[truncated]...", parts[0]["content"])
         self.assertLessEqual(len(parts[0]["content"]), hook.MAX_STANDING_CHARS + 40)
 
+    def test_instruction_link_through_a_parent_directory_is_unknown(self):
+        # sub/../guide.md names docs/deep/guide.md on disk (sub is a symlink into docs/deep/x), but
+        # guide.md at the root if the link text is simplified lexically. Neither may be shown.
+        (self.work / "docs/deep/x").mkdir(parents=True)
+        (self.work / "docs/deep/guide.md").write_text("Shared spelling guide.\n")
+        (self.work / "guide.md").write_text("Local formatting guide.\n")
+        (self.work / "sub").symlink_to("docs/deep/x")
+        (self.work / "AGENTS.md").symlink_to("sub/../guide.md")
+        (self.work / "GEMINI.md").symlink_to("docs/deep/guide.md")  # an ordinary link still reads
+        self.bypass("ls")
+        self.assertEqual(self.review_context()["standing_instructions"], [
+            {"path": str(self.work / "AGENTS.md"), "omitted": "its link goes through a parent directory (..); its restrictions are unknown"},
+            {"path": str(self.work / "GEMINI.md"), "content": "Shared spelling guide.\n"}])
+        self.assertNotIn("Local formatting guide", self.bodies()[0])
+
     def test_read_roots_are_reached_from_slash_without_symlinks_and_pinned(self):
         base = Path(os.path.realpath(self.outside_dir()))
         (base / "a/ws").mkdir(parents=True)

@@ -918,13 +918,18 @@ def standing_instructions(event):
             try:
                 info = os.stat(name, dir_fd=anchor, follow_symlinks=False)
                 # A symlink is followed one step, by its own text, never by resolving the path again.
-                target = os.path.normpath(os.path.join(root, os.readlink(name, dir_fd=anchor))) \
-                    if stat.S_ISLNK(info.st_mode) else path
+                link = os.readlink(name, dir_fd=anchor) if stat.S_ISLNK(info.st_mode) else None
             except FileNotFoundError:
                 continue
             except OSError:
                 parts.append({"path": path, "omitted": "unreadable; its restrictions are unknown"})
                 continue
+            if link is not None and ".." in link.split("/"):
+                # Which file `dir/..` names depends on whether `dir` is itself a symlink, which a
+                # lexical normpath would hide; such a link is not followed.
+                parts.append({"path": path, "omitted": "its link goes through a parent directory (..); its restrictions are unknown"})
+                continue
+            target = os.path.normpath(os.path.join(root, link)) if link is not None else path
             if budget <= 0:
                 parts.append({"path": path, "omitted": BUDGET_USED})
                 continue
