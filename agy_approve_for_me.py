@@ -317,10 +317,14 @@ def resolve_root(path):
     return RESOLVED_ROOTS[path]
 
 
+def workspace_roots(event):
+    """Every resolved workspace root the host gave, each once, trusted for unreviewed writes or not."""
+    return list(dict.fromkeys(resolve_root(str(w)) for w in event.get("workspacePaths") or [] if w))
+
+
 def workspaces(event):
     """Resolved workspace roots that may be trusted for unreviewed writes."""
-    roots = [resolve_root(str(w)) for w in event.get("workspacePaths") or [] if w]
-    return [r for r in roots if trusted_root(r)]
+    return [r for r in workspace_roots(event) if trusted_root(r)]
 
 
 def artifact_dir(event):
@@ -909,7 +913,9 @@ BUDGET_USED = "the instruction budget is used up; its restrictions are unknown"
 def standing_instructions(event):
     """Workspace-root AGENTS.md and GEMINI.md, as restrictions the review must respect.
 
-    Each is read with read_confined, rooted in the workspace that holds it: one that is a symlink is
+    Every workspace root counts, also one not trusted for unreviewed writes (such as an agent's home
+    inside a hidden directory): its instructions bind the agent all the same, and only these two names
+    at its root are read. Each is read with read_confined, rooted in the workspace that holds it: one that is a symlink is
     read only when its link text names a regular file inside that workspace, reached without
     further symlinks. One that exists but cannot be
     read that way is listed with "omitted", so the review knows its restrictions are unknown rather
@@ -918,7 +924,7 @@ def standing_instructions(event):
     workspace's pinned descriptor (pinned_root); a missing file is not listed, and a workspace that
     cannot be opened that way is listed once, its instruction files unknown."""
     parts, budget = [], MAX_STANDING_CHARS
-    for root in workspaces(event):
+    for root in workspace_roots(event):
         try:
             anchor = pinned_root(root)
         except OSError:

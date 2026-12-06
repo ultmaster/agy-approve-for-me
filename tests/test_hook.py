@@ -1291,6 +1291,19 @@ class HookTest(unittest.TestCase):
         self.assertEqual(files["api_token"]["omitted"], "looks like credential material")
         self.assertNotIn("CREDENTIAL-SENTINEL", self.bodies()[-1])
 
+    def test_instruction_files_of_an_untrusted_workspace_still_restrict(self):
+        home = self.tmp / "home"
+        bot = home / ".bots/helper"
+        bot.mkdir(parents=True)
+        (bot / "AGENTS.md").write_text("Never message other bots without the owner.\n")
+        self.env["HOME"] = str(home)
+        out = self.run_hook({"Path": str(bot / "notes.md"), "Content": "x"}, name="write_file", workspacePaths=[str(bot)], cwd=str(bot))
+        self.assertEqual(out["decision"], "auto_approve")  # reviewed, not approved by the workspace rule
+        self.assertEqual(len(self.stub.requests), 1)
+        self.assertEqual(self.review_context()["standing_instructions"],
+                         [{"path": str(bot / "AGENTS.md"), "content": "Never message other bots without the owner.\n"}])
+        self.assertEqual(self.review_context()["workspaces"], [str(bot)])
+
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()
         self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)
