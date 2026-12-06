@@ -948,6 +948,44 @@ class HookTest(unittest.TestCase):
         self.stub.reply = labels(unreviewed=True, dangerous=True, requested=True)
         self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "force_ask")
 
+    def outside_dir(self):
+        """A directory outside every workspace, artifact and temporary directory the hook reads."""
+        outside = Path(tempfile.mkdtemp(dir=os.path.expanduser("~")))
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        return outside
+
+    def bodies(self):
+        return [json.dumps(r["body"]) for r in self.stub.requests]
+
+    def test_historical_write_outside_the_read_directories_is_never_opened(self):
+        outside = self.outside_dir()
+        target = outside / "helper.py"
+        target.write_text("OUTSIDE-SENTINEL-41c9 = 'unrelated existing content'\n")  # the write may have failed
+        proposed = "x = 1\n" * 1000  # clipped in history
+        self.write_transcript({"type": "USER_INPUT", "content": "Tidy the helper and run the tests."},
+                              {"type": "PLANNER_RESPONSE", "tool_calls": [
+                                  {"name": "write_file", "args": {"Path": str(target), "Content": proposed}}]})
+        self.stub.reply = labels()
+        self.bypass("python3 -m pytest -q tests/")
+        self.assertNotIn("OUTSIDE-SENTINEL-41c9", self.bodies()[0])
+        entry = [f for f in self.review_context()["files"] if f["path"] == str(target)]
+        self.assertEqual(entry, [{"id": "f1", "path": str(target), "why": "written by the agent earlier; its history entry is cut",
+                                  "written_by_agent": True, "omitted": "outside the directories the hook reads", "inspectable": False}])
+        self.assertNotIn("OUTSIDE-SENTINEL-41c9", self.log.read_text())
+        # The same evidence built in process: the file is never opened.
+        hook, opened = self.load_hook(), []
+        real_open = open
+
+        def spy(path, *args, **kwargs):
+            opened.append(os.path.realpath(path) if isinstance(path, (str, Path)) else path)
+            return real_open(path, *args, **kwargs)
+
+        event = {"cwd": str(self.work), "workspacePaths": [str(self.work)], "transcriptPath": str(self.transcript), "conversationId": "c"}
+        with mock.patch.object(hook, "open", spy, create=True):
+            hook.review_context(event, "run_command", {"CommandLine": f"python3 -m pytest -q tests/ && cat {target}", "BypassSandbox": True}, "t")
+        self.assertIn(str(self.transcript), opened)
+        self.assertNotIn(str(target), opened)
+
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()
         self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)
