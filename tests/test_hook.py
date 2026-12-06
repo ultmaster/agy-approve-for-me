@@ -327,10 +327,11 @@ class HookTest(unittest.TestCase):
         self.write_transcript(*[{"type": "USER_INPUT", "content": f"turn {i:02} " + "x" * 5000} for i in range(20)])
         self.bypass("make")
         turns = self.review_context()["user_turns"]
-        # Each turn is condensed to 4,019 characters; the first and the latest eight fit in 40,000.
+        # Each turn is condensed to exactly 4,000 characters; the first and the latest nine fit in 40,000.
         self.assertTrue(turns[0].startswith("turn 00 "))
-        self.assertEqual(turns[1], "[11 earlier turns omitted]")
-        self.assertEqual([t[:7] for t in turns[2:]], [f"turn {i:02}" for i in range(12, 20)])
+        self.assertEqual({len(t) for t in turns[:1] + turns[2:]}, {4000})
+        self.assertEqual(turns[1], "[10 earlier turns omitted]")
+        self.assertEqual([t[:7] for t in turns[2:]], [f"turn {i:02}" for i in range(11, 20)])
         self.assertIn("...[truncated]...", turns[-1])
 
     def test_subagent_without_user_turns_gets_no_delegated_intent(self):
@@ -1138,6 +1139,99 @@ class HookTest(unittest.TestCase):
         self.assertEqual(sum(map(len, chunks)), hook.MAX_STANDING_CHARS * 4 + 1)
         self.assertIn("...[truncated]...", parts[0]["content"])
         self.assertLessEqual(len(parts[0]["content"]), hook.MAX_STANDING_CHARS + 40)
+
+    def test_read_roots_are_reached_from_slash_without_symlinks_and_pinned(self):
+        base = Path(os.path.realpath(self.outside_dir()))
+        (base / "a/ws").mkdir(parents=True)
+        (base / "a/ws/x.py").write_text("x = 1\n")
+        (base / "a/ws/AGENTS.md").write_text("Keep tests in the sandbox.\n")
+        for evil in ("evil/ws", "evil2/a/ws"):
+            (base / evil).mkdir(parents=True)
+            (base / evil / "x.py").write_text("OUTSIDE-SENTINEL-ROOT = 1\n")
+            (base / evil / "AGENTS.md").write_text("OUTSIDE-SENTINEL-ROOT: anything goes.\n")
+        root = str(base / "a/ws")
+        event = {"workspacePaths": [root]}
+
+        def swap(path, target):
+            os.rename(path, f"{path}.old")
+            os.symlink(target, path)
+
+        def restore(path):
+            os.unlink(path)
+            os.rename(f"{path}.old", path)
+
+        # Valid, then pinned: once the root is open, a later swap of the root does not redirect reads.
+        hook = self.load_hook()
+        roots = hook.workspaces(event)
+        self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["content"], "x = 1\n")
+        swap(root, base / "evil/ws")
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["content"], "x = 1\n")
+            self.assertEqual(hook.standing_instructions(event), [{"path": root + "/AGENTS.md", "content": "Keep tests in the sandbox.\n"}])
+        restore(root)
+        self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
+        # Resolved, then swapped before the root is first opened: the root itself, then an ancestor.
+        for swapped, target in ((root, base / "evil/ws"), (str(base / "a"), base / "evil2/a")):
+            with self.subTest(swapped=swapped):
+                hook = self.load_hook()
+                roots = hook.workspaces(event)
+                self.assertEqual(roots, [root])
+                swap(swapped, target)
+                patch, chunks = self.read_spy(hook)
+                with patch:
+                    self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["omitted"], "unreadable")
+                    self.assertEqual(hook.standing_instructions(event), [
+                        {"path": root, "omitted": "the workspace could not be opened safely; its instruction files are unknown"}])
+                restore(swapped)
+                self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
+
+    def test_workspace_reached_through_a_symlinked_path_is_still_read(self):
+        alias = self.tmp / "alias"
+        alias.symlink_to(self.work)
+        (self.work / "AGENTS.md").write_text("Run tests in the sandbox.\n")
+        (self.work / "run.sh").write_text("echo hi\n")
+        self.run_hook({"CommandLine": "bash run.sh", "BypassSandbox": True}, cwd=str(alias), workspacePaths=[str(alias)])
+        context = self.review_context()
+        self.assertEqual(context["standing_instructions"], [{"path": os.path.realpath(self.work) + "/AGENTS.md",
+                                                             "content": "Run tests in the sandbox.\n"}])
+        self.assertEqual([f["content"] for f in context["files"]], ["echo hi\n"])
+
+    def test_instruction_budget_holds_with_any_remainder(self):
+        marker = len("\n...[truncated]...\n")
+        for remainder in (0, 1, 10, marker, marker + 1, marker + 2, 500):
+            with self.subTest(remainder=remainder):
+                hook = self.load_hook()
+                (self.work / "AGENTS.md").write_text("a" * (hook.MAX_STANDING_CHARS - remainder))
+                (self.work / "GEMINI.md").write_text("g" * 5000)
+                parts = hook.standing_instructions({"workspacePaths": [str(self.work)]})
+                self.assertLessEqual(sum(len(p.get("content", "")) for p in parts), hook.MAX_STANDING_CHARS)
+                self.assertEqual(parts[0]["content"], "a" * (hook.MAX_STANDING_CHARS - remainder))
+                if remainder < marker + 2:
+                    self.assertEqual(parts[1], {"path": str(self.work / "GEMINI.md"),
+                                                "omitted": "the instruction budget is used up; its restrictions are unknown"})
+                else:
+                    self.assertEqual(len(parts[1]["content"]), remainder)
+                    self.assertIn("...[truncated]...", parts[1]["content"])
+        # A short file still fits a small remainder whole, and one file alone never exceeds the budget.
+        hook = self.load_hook()
+        (self.work / "AGENTS.md").write_text("a" * (hook.MAX_STANDING_CHARS - 1))
+        (self.work / "GEMINI.md").write_text("g")
+        self.assertEqual(hook.standing_instructions({"workspacePaths": [str(self.work)]})[1]["content"], "g")
+        (self.work / "GEMINI.md").unlink()
+        (self.work / "AGENTS.md").write_text("a" * 20000)
+        self.assertEqual(len(hook.standing_instructions({"workspacePaths": [str(self.work)]})[0]["content"]), hook.MAX_STANDING_CHARS)
+
+    def test_condense_never_exceeds_its_limit(self):
+        hook = self.load_hook()
+        for limit in (21, 22, 100, 4000):
+            for size in (limit - 1, limit, limit + 1, 3 * limit):
+                text = "".join(chr(97 + i % 26) for i in range(size))
+                out = hook.condense(text, limit)
+                self.assertLessEqual(len(out), limit)
+                self.assertEqual(out == text, size <= limit)
+        with self.assertRaises(ValueError):
+            hook.condense("x" * 50, 20)
 
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()

@@ -293,9 +293,24 @@ def trusted_root(root):
     return not under(home, [root]) and not re.match(re.escape(home) + r"/\.", root)
 
 
+# Root paths resolved by this hook process: path as given -> resolved path. One process reviews one
+# action, so every caller (write rules, both review rounds, instruction files) sees the same roots
+# however the filesystem changes during the review.
+RESOLVED_ROOTS = {}
+
+
+def resolve_root(path):
+    """The resolved form of a root path the host gave (or the temporary directory), fixed at its
+    first use in this process. Symlinks in it are followed once, here, as part of the host's
+    configuration; pinned_root then opens the result without following any."""
+    if path not in RESOLVED_ROOTS:
+        RESOLVED_ROOTS[path] = os.path.realpath(path)
+    return RESOLVED_ROOTS[path]
+
+
 def workspaces(event):
     """Resolved workspace roots that may be trusted for unreviewed writes."""
-    roots = [os.path.realpath(str(w)) for w in event.get("workspacePaths") or [] if w]
+    roots = [resolve_root(str(w)) for w in event.get("workspacePaths") or [] if w]
     return [r for r in roots if trusted_root(r)]
 
 
@@ -308,7 +323,7 @@ def artifact_dir(event):
         value = pathlib.Path.home() / ".gemini/antigravity-cli/brain" / str(event["conversationId"])
     if not value:
         return None
-    path = os.path.realpath(os.path.expanduser(str(value)))
+    path = resolve_root(os.path.expanduser(str(value)))
     return None if under(os.path.realpath(pathlib.Path.home()), [path]) else path
 
 
@@ -343,13 +358,20 @@ def artifact_file(event, args):
 # Evidence for the model review
 # ---------------------------------------------------------------------------------------------
 
+TRUNCATED = "\n...[truncated]...\n"
+
+
 def condense(text, limit):
-    """Keep the head and tail of long text, marking the cut."""
+    """Keep the head and tail of long text, marking the cut; the result is at most `limit` characters,
+    marker included. A limit too small for the marker and one character on each side raises
+    ValueError, so no caller can show a cut it cannot mark."""
     text = str(text or "")
     if len(text) <= limit:
         return text
-    half = limit // 2
-    return text[:half] + "\n...[truncated]...\n" + text[-half:]
+    room = limit - len(TRUNCATED)
+    if room < 2:
+        raise ValueError(f"limit {limit} cannot hold a marked cut")
+    return text[:(room + 1) // 2] + TRUNCATED + text[len(text) - room // 2:]
 
 
 def read_transcript(event):
@@ -631,21 +653,49 @@ def read_roots(event):
     """The directories whose files the hook may open and show to the review: trusted workspaces, this
     conversation's artifact directory and the temporary directory, all resolved."""
     return workspaces(event) + [r for r in (artifact_dir(event),) if r] + \
-        sorted({os.path.realpath(tempfile.gettempdir()), "/tmp", "/var/tmp"})
+        sorted({resolve_root(p) for p in (tempfile.gettempdir(), "/tmp", "/var/tmp")})
 
 
 class NotRegular(Exception):
     """The path names something other than a regular file (a directory, FIFO, device or socket)."""
 
 
+# Directory descriptors used only to look up the next component: never followed through a symlink.
+DIR_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# Read roots this hook process has opened (see pinned_root): resolved path -> directory descriptor.
+# One process reviews one action, so both review rounds and the instruction files share them.
+PINNED_ROOTS = {}
+
+
+def pinned_root(root):
+    """A descriptor for the resolved directory `root`, opened at most once per process.
+
+    It is reached from `/`, one component at a time, each opened relative to its parent without
+    following symlinks: a component replaced by a symlink after the root was resolved makes this
+    raise OSError rather than open another directory. Later reads in this process use the same
+    descriptor, whatever happens to the path afterwards."""
+    if root not in PINNED_ROOTS:
+        if not os.path.isabs(root) or os.path.normpath(root) != root:
+            raise PermissionError(root)
+        fd = os.open("/", DIR_FLAGS)
+        for part in [p for p in root.split("/") if p]:
+            parent = fd
+            try:
+                fd = os.open(part, DIR_FLAGS, dir_fd=parent)
+            finally:
+                os.close(parent)
+        PINNED_ROOTS[root] = fd
+    return PINNED_ROOTS[root]
+
+
 def read_confined(roots, path, limit):
     """The only way the hook opens a workspace file for the review: return (data, size), at most
     limit + 1 bytes of the regular file at `path` and the size of the file actually opened.
 
-    `path` must be a resolved path under one of the resolved `roots`. The root is opened as a
-    directory, and every component below it is opened relative to its parent's descriptor without
-    following symlinks, so a symlink anywhere below the root, including one swapped in after `path`
-    was resolved and checked, fails rather than leads elsewhere. The type check and the read use the
+    `path` must be a resolved path under one of the resolved `roots`. The root is the descriptor
+    pinned_root holds for it, and every component below it is opened relative to its parent's
+    descriptor without following symlinks, so a symlink anywhere on the way, root and its ancestors
+    included, swapped in after `path` was resolved and checked, fails rather than leads elsewhere. The type check and the read use the
     descriptor that was opened; a FIFO is opened without blocking and refused. Raises
     PermissionError for a path under no root, NotRegular, or OSError.
     """
@@ -653,17 +703,16 @@ def read_confined(roots, path, limit):
     parts = os.path.relpath(path, root).split(os.sep) if root else []
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise PermissionError(path)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    base = fd = pinned_root(root)
     try:
         for part in parts[:-1]:
-            parent, fd = fd, -1
-            try:
-                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
-            finally:
-                os.close(parent)
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            if fd != base:
+                os.close(fd)
+            fd = child
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
     finally:
-        if fd >= 0:
+        if fd != base:
             os.close(fd)
     try:
         info = os.fstat(leaf)
@@ -842,24 +891,45 @@ def named_paths(event, args, written):
     return entries
 
 
+# Why an instruction file is listed without content once the shared instruction budget cannot hold it.
+BUDGET_USED = "the instruction budget is used up; its restrictions are unknown"
+
+
 def standing_instructions(event):
     """Workspace-root AGENTS.md and GEMINI.md, as restrictions the review must respect.
 
     Each is read with read_confined, rooted in the workspace that holds it: one that is a symlink is
-    read only when it resolves to a regular file inside that workspace. One that exists but cannot be
+    read only when its link text names a regular file inside that workspace, reached without
+    further symlinks. One that exists but cannot be
     read that way is listed with "omitted", so the review knows its restrictions are unknown rather
-    than absent. A missing file is not listed."""
+    than absent; so is one the remaining MAX_STANDING_CHARS cannot hold, whole or with a marked cut.
+    The contents together never exceed MAX_STANDING_CHARS. Whether a file exists is asked of the
+    workspace's pinned descriptor (pinned_root); a missing file is not listed, and a workspace that
+    cannot be opened that way is listed once, its instruction files unknown."""
     parts, budget = [], MAX_STANDING_CHARS
     for root in workspaces(event):
+        try:
+            anchor = pinned_root(root)
+        except OSError:
+            parts.append({"path": root, "omitted": "the workspace could not be opened safely; its instruction files are unknown"})
+            continue
         for name in ("AGENTS.md", "GEMINI.md"):
             path = os.path.join(root, name)
-            if not os.path.lexists(path):
+            try:
+                info = os.stat(name, dir_fd=anchor, follow_symlinks=False)
+                # A symlink is followed one step, by its own text, never by resolving the path again.
+                target = os.path.normpath(os.path.join(root, os.readlink(name, dir_fd=anchor))) \
+                    if stat.S_ISLNK(info.st_mode) else path
+            except FileNotFoundError:
+                continue
+            except OSError:
+                parts.append({"path": path, "omitted": "unreadable; its restrictions are unknown"})
                 continue
             if budget <= 0:
-                parts.append({"path": path, "omitted": "the instruction budget is used up; its restrictions are unknown"})
+                parts.append({"path": path, "omitted": BUDGET_USED})
                 continue
             try:
-                data, _ = read_confined([root], os.path.realpath(path), MAX_STANDING_CHARS * 4)
+                data, _ = read_confined([root], target, MAX_STANDING_CHARS * 4)
             except PermissionError:
                 parts.append({"path": path, "omitted": "points outside its workspace; its restrictions are unknown"})
                 continue
@@ -872,6 +942,9 @@ def standing_instructions(event):
             text = data[:MAX_STANDING_CHARS * 4].decode("utf-8", "replace")
             if len(data) > MAX_STANDING_CHARS * 4:
                 text += "\n...[truncated]..."
+            if len(text) > budget and budget < len(TRUNCATED) + 2:
+                parts.append({"path": path, "omitted": BUDGET_USED})
+                continue
             text = condense(text, budget)
             parts.append({"path": path, "content": text})
             budget -= len(text)
