@@ -1248,6 +1248,42 @@ class HookTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hook.condense("x" * 50, 20)
 
+    # --- audit remediation (2026-12-06 decision log audit) -------------------------------------------
+
+    def test_credential_words_count_only_as_whole_names(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        cases = [
+            (str(outside / "team-92-token-usage-audit-2026-12-06.md"), "auto_approve"),
+            (str(outside / "neburst-token-handoff.txt"), "auto_approve"),
+            (str(outside / "secret-santa/plan.md"), "auto_approve"),
+            ("/home/someone/src/tokenizer.py", "auto_approve"),
+            ("/home/someone/.config/demo/github_token", "force_ask"),
+            ("/home/someone/.config/demo/token.json", "force_ask"),
+            ("/home/someone/app/secrets/db.json", "force_ask"),
+            ("/home/someone/client_secret.json", "force_ask"),
+            ("/home/someone/.local/share/keyrings/login.keyring", "force_ask"),
+            ("/home/someone/.config/chromium/Default/Cookies", "force_ask"),
+        ]
+        for path, decision in cases:
+            with self.subTest(path=path):
+                self.assertEqual(self.run_hook({"Path": path}, name="read_file")["decision"], decision)
+        brain = self.tmp / "brain/c1"
+        handoff = brain / "scratch/neburst-token-handoff.txt"
+        out = self.run_hook({"Path": str(handoff), "Content": "x"}, name="write_file", artifactDirectoryPath=str(brain))
+        self.assertEqual(out["decision"], "auto_approve")
+        self.assertEqual(self.stub.requests, [])
+        # A message body named like that is shown to the review; a real credential file stays withheld.
+        handoff.parent.mkdir(parents=True)
+        handoff.write_text("Audit token usage per model for last week.\n")
+        (brain / "scratch/api_token").write_text("CREDENTIAL-SENTINEL\n")
+        self.bypass(f"agentctl send --to bot:helper --body-file {handoff} && cat {brain}/scratch/api_token",
+                    artifactDirectoryPath=str(brain))
+        files = {Path(f["path"]).name: f for f in self.review_context()["files"]}
+        self.assertEqual(files["neburst-token-handoff.txt"]["content"], "Audit token usage per model for last week.\n")
+        self.assertEqual(files["api_token"]["omitted"], "looks like credential material")
+        self.assertNotIn("CREDENTIAL-SENTINEL", self.bodies()[-1])
+
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()
         self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)

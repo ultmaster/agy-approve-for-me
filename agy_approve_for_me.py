@@ -132,13 +132,22 @@ MAX_NAMED_PATHS = 40
 WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content",
                "multi_replace_file_content"}
 
-# Paths whose contents are credentials or keys. Reads outside the workspace confirm with the user.
+# Words that name a credential store when they are a whole name, not when they appear inside a longer
+# one: "token" marks `github_token`, `token.json` or a `tokens/` directory, not a report about token
+# usage such as `token-usage-audit.md` (see SECRET_PATH).
+CREDENTIAL_WORD = (r"(secrets?|tokens?|credentials?|creds|passwords?|passwd|api[-_]?keys?|private[-_]?keys?"
+                   r"|cookies|keyrings?)")
+# Paths whose contents are credentials or keys. Reads outside the workspace confirm with the user, writes
+# outside it ask, and a file the review would see is listed without its content. Known stores match by
+# location or file name; a credential word matches only as a whole path component (`secrets/`) or as the
+# last segment of a file name, split at `-`, `_` and `.`, with at most one extension after it.
 SECRET_PATH = re.compile(
     r"(^|[/~])\.ssh(/|$)|id_(rsa|dsa|ecdsa|ed25519)|\.aws/|\.gnupg|\.netrc|\.git-credentials|\.pgpass"
-    r"|(^|/)\.env(\.|$)|\.env$|credentials|/etc/(shadow|gshadow|sudoers)|\.kube/config|\.docker/config"
+    r"|(^|/)\.env(\.|$)|\.env$|/etc/(shadow|gshadow|sudoers)|\.kube/config|\.docker/config"
     r"|\.config/(gh|gcloud|rclone)/|(^|/)\.(npmrc|pypirc)$|(^|/)auth\.json$|(^|/)(logins\.json|key[34]\.db)$"
-    r"|keyring|\.pem$|\.key$|secret|token|\.password-store|_history$|^/proc/(\d+|self|thread-self)/"
-    r"|cookies|login data", re.I)
+    r"|\.pem$|\.key$|\.password-store|_history$|^/proc/(\d+|self|thread-self)/|login data"
+    r"|(^|/)\.?" + CREDENTIAL_WORD + r"/"
+    r"|(^|/)([^/]*[-_.])?" + CREDENTIAL_WORD + r"(\.[^./]+)?$", re.I)
 # Writes that change what runs at login or on the PATH, what an agent is allowed to do or which
 # MCP servers it starts (hooks, settings, MCP configuration, its own transcripts, which the review
 # reads as the user's words), what Git runs (anything inside a `.git` directory or a `.git` file

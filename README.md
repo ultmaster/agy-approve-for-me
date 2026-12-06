@@ -12,7 +12,7 @@ This is an unofficial community project, not affiliated with Google.
 
 | Tool call | Decision |
 | --- | --- |
-| `read_file` of credential-looking files (SSH keys, `.env`, cloud and `gh` credentials, browser logins, shell history, `/proc/*/environ`) outside the workspace | `force_ask` |
+| `read_file` of credential-looking files (SSH keys, `.env`, cloud and `gh` credentials, browser logins, shell history, `/proc/*/environ`, and names whose last part is a credential word such as `github_token`, `token.json` or `secrets.yaml`, but not a word inside a longer name such as `token-usage-audit.md`) outside the workspace | `force_ask` |
 | any other `read_file` | `auto_approve` |
 | `write_file` / `edit_file` to a guardrail, startup, system or Git-internal path (shell rc files, `/etc`, systemd and autostart units, `~/.ssh`, any `.git` path, `~/.local/bin`, agent hooks, settings and MCP configuration including a workspace's `.agents/hooks.json` and `.agents/mcp_config.json`, agent transcripts, this hook's own file), anywhere | `force_ask` |
 | a write to credential-looking files outside the workspace | `force_ask` |
