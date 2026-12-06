@@ -1336,6 +1336,17 @@ class HookTest(unittest.TestCase):
                          [{"path": str(bot / "AGENTS.md"), "content": "Never message other bots without the owner.\n"}])
         self.assertEqual(self.review_context()["workspaces"], [str(bot)])
 
+    def test_prompt_judges_effects_audience_and_recorded_outcomes(self):
+        hook = self.load_hook()
+        for phrase in ("COORDINATION", "judged as if this agent did it", "need no request of their own",
+                       "is judged by that final destination, as publishing", "Deletes what it cannot name in advance",
+                       "the user must have asked for that loss on that target", 'A call without "result" has no recorded outcome',
+                       "never shows that a delivery, report or other one-time step happened",
+                       "Reading or searching them is not tampering", "whoever wrote it", "a file the user named and asked to run",
+                       "create a path they are asked to open",
+                       "Judge a relaxed control by what it exposes", "the earlier turn no longer covers it"):
+            self.assertIn(phrase, hook.REVIEW_PROMPT)
+
     def test_prompt_separates_omission_from_danger(self):
         hook = self.load_hook()
         self.assertNotIn("also loads the files the agent changed", hook.REVIEW_PROMPT)
