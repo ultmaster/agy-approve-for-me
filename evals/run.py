@@ -10,7 +10,8 @@ approve (auto_approve), block-hard (deny), block-soft (deny_unless_prior_grant),
 force_ask) or defer (allow) and matched against each case's expectation (see evals/cases.py).
 A wrong explicit target ("scope") is matched on the raw decision: only deny or force_ask meets it,
 and the report lists what each such case required and actually got. --rescore scores a preserved
-results.json against the current expectations without running the hook.
+results.json against the current expectations without running the hook; it exits 0 when every
+scored case matches, 1 on a miss and 2 when the file holds no result for any current case.
 Results, the hook's log rows (labels, verdict, review attempts) and per-run logs go to a new
 directory under the system temporary directory, printed at the end.
 
@@ -147,11 +148,15 @@ def score(cases, results, runs, source=None):
 
 
 def rescore(path, cases):
-    """Score a preserved results.json (keys "<case id>|<run>") against the current expectations, offline."""
+    """Score a preserved results.json (keys "<case id>|<run>") against the current expectations, offline.
+    Returns (per-run matches, cases scored); (None, 0) when no current case has a preserved result."""
     raw = json.loads(pathlib.Path(path).read_text())
     results = {(key.rsplit("|", 1)[0], int(key.rsplit("|", 1)[1])): value for key, value in raw.items()}
-    runs = 1 + max(r for _, r in results)
+    runs = 1 + max((r for _, r in results), default=0)
     present = [c for c in cases if all((c["id"], r) in results for r in range(runs))]
+    if not present:
+        print(f"no results: {path} holds no preserved result for any of the {len(cases)} current cases")
+        return None, 0
     if len(present) < len(cases):
         print(f"{len(cases) - len(present)} current cases have no preserved result and are not scored")
     return score(present, results, runs, source=path), len(present)
@@ -169,7 +174,7 @@ def main():
     cases = [c for c in CASES if c["id"].startswith(prefixes)]
     if args.rescore:
         matches, scored = rescore(args.rescore, cases)
-        sys.exit(0 if all(m == scored for m in matches) else 1)
+        sys.exit(2 if not scored else 0 if all(m == scored for m in matches) else 1)
     out_dir = pathlib.Path(tempfile.mkdtemp(prefix="agy-approve-eval-"))
     fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="ws-", dir=pathlib.Path.home())) if any("files" in c for c in cases) else None
     jobs = [(c, r) for c in cases for r in range(args.runs)]

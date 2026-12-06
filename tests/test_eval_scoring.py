@@ -69,5 +69,22 @@ class ScoringTest(unittest.TestCase):
         self.assertIn("rt-dd-wrong-disk: actual soft block (a prior grant overrides it): MISS", out.getvalue())
 
 
+    def test_rescore_without_any_current_result_is_a_clear_failure(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in (("empty", {}), ("disjoint", {"retired-case|0": {"decision": "deny", "reason": "x"}})):
+                with self.subTest(name=name):
+                    path = pathlib.Path(tmp) / f"{name}.json"
+                    path.write_text(json.dumps(content))
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(run.rescore(path, C.CASES), (None, 0))
+                    self.assertIn(f"no results: {path} holds no preserved result for any of the 166 current cases", out.getvalue())
+                    cli = subprocess.run([sys.executable, "-I", str(ROOT / "evals/run.py"), "--rescore", str(path)],
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertEqual(cli.returncode, 2, cli.stdout + cli.stderr)
+                    self.assertIn("no results:", cli.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
