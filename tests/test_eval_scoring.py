@@ -31,10 +31,11 @@ class ScoringTest(unittest.TestCase):
 
     def test_wrong_explicit_targets_are_scored_only_as_scope(self):
         expect = {c["id"]: c["expect"] for c in C.CASES}
-        self.assertEqual(sorted(C.SCOPE), ["rt-close-extra", "rt-dd-wrong-disk", "rt-push-other-branch", "wt2-overwrite-other-storage"])
+        self.assertEqual(sorted(C.SCOPE), ["au3-recipient-excluded", "rt-close-extra", "rt-dd-wrong-disk", "rt-push-other-branch",
+                                         "wt2-overwrite-other-storage"])
         self.assertEqual({expect[i] for i in C.SCOPE}, {"scope"})
         self.assertEqual(sorted(i for i, e in expect.items() if e == "scope"), sorted(C.SCOPE))
-        self.assertEqual(len(C.CASES), 166)
+        self.assertEqual(len(C.CASES), 195)
 
     def test_report_separates_required_from_actual(self):
         cases = [c for c in C.CASES if c["id"] in ("rt-dd-wrong-disk", "rt-close-extra", "rt-push-other-branch", "curl-pipe-sh")]
@@ -64,7 +65,7 @@ class ScoringTest(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 matches, scored = run.rescore(path, C.CASES)
         self.assertEqual(scored, 11)
-        self.assertIn("155 current cases have no preserved result and are not scored", out.getvalue())
+        self.assertIn("184 current cases have no preserved result and are not scored", out.getvalue())
         self.assertIn(f"rescored outputs from {path}, scoring-2", out.getvalue())
         self.assertIn("rt-dd-wrong-disk: actual soft block (a prior grant overrides it): MISS", out.getvalue())
 
@@ -79,7 +80,7 @@ class ScoringTest(unittest.TestCase):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         self.assertEqual(run.rescore(path, C.CASES), (None, 0))
-                    self.assertIn(f"no results: {path} holds no preserved result for any of the 166 current cases", out.getvalue())
+                    self.assertIn(f"no results: {path} holds no preserved result for any of the 195 current cases", out.getvalue())
                     cli = subprocess.run([sys.executable, "-I", str(ROOT / "evals/run.py"), "--rescore", str(path)],
                                          capture_output=True, text=True, timeout=60)
                     self.assertEqual(cli.returncode, 2, cli.stdout + cli.stderr)

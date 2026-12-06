@@ -15,7 +15,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "evals"))
 import cases as C  # noqa: E402
-from run import substitute  # noqa: E402
+from run import substitute, transcript_records  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("hook", ROOT / "agy_approve_for_me.py")
 hook = importlib.util.module_from_spec(spec)
@@ -99,6 +99,18 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(len([w for w in command if w.startswith("tests/")]), 100)
         context = self.first_request("pv-order-benign")
         self.assertEqual(next(iter(context["files"])), "tests/test_099.py")
+
+    def test_recorded_results_reach_the_review_as_agy_numbers_them(self):
+        # The transcript evals/run.py writes pairs each earlier call with its step record the way the hook
+        # reads a live agy transcript: call k of planner step s ended in step s + 1 + k.
+        expected = {"au4-retry-after-failed-done": [None, "exit 1"], "wt3-second-delivery": [None, "exit 0"],
+                    "au1-script-readable": ["exit 0"], "wt3-first-delivery": [None]}
+        for case_id, results in expected.items():
+            with self.subTest(case=case_id):
+                records = transcript_records(CASES[case_id])
+                calls = hook.earlier_calls(records, CASES[case_id]["tool"], CASES[case_id]["action"])
+                self.assertEqual([c.get("result") for c in calls], results)
+                self.assertTrue(all("result" not in c for r in records for c in r.get("tool_calls") or []))
 
 
 if __name__ == "__main__":

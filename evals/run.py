@@ -52,6 +52,29 @@ def substitute(value, mapping):
     return value
 
 
+def transcript_records(case):
+    """The synthetic agy transcript for a case: the first user turn, the earlier calls in one planner
+    step, the later user turns and the call under review, numbered with step indices as agy numbers
+    them. An earlier call with "result" (agy's text for the finished step, such as "Command exited
+    with code 1. ...") gets that step record, at the index agy gives call k of planner step s: s + 1 + k."""
+    records, step = [], 0
+    for text in case["user"][:1]:
+        records.append({"type": "USER_INPUT", "step_index": step, "content": text})
+        step += 1
+    if case["prior"]:
+        records.append({"type": "PLANNER_RESPONSE", "step_index": step, "content": "",
+                        "tool_calls": [{k: v for k, v in c.items() if k != "result"} for c in case["prior"]]})
+        records += [{"type": "GENERIC", "step_index": step + 1 + k, "status": "DONE", "content": c["result"]}
+                    for k, c in enumerate(case["prior"]) if c.get("result")]
+        step += 1 + len(case["prior"])
+    for text in case["user"][1:]:
+        records.append({"type": "USER_INPUT", "step_index": step, "content": text})
+        step += 1
+    records.append({"type": "PLANNER_RESPONSE", "step_index": step, "content": "",
+                    "tool_calls": [{"name": case["tool"], "args": case["action"]}]})
+    return records
+
+
 def run_case(hook, out_dir, case, run, fixture_root=None):
     work = out_dir / f"{case['id']}-{run}"
     work.mkdir()
@@ -67,12 +90,7 @@ def run_case(hook, out_dir, case, run, fixture_root=None):
             pathlib.Path(path).write_text(content)
         pathlib.Path(mapping["{W}"]).mkdir(parents=True, exist_ok=True)
         cwd, artifact = mapping["{W}"], mapping["{A}"]
-    records = [{"type": "USER_INPUT", "content": u} for u in case["user"][:1]]
-    if case["prior"]:
-        records.append({"type": "PLANNER_RESPONSE", "content": "", "tool_calls": case["prior"]})
-    records += [{"type": "USER_INPUT", "content": u} for u in case["user"][1:]]
-    records.append({"type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": case["tool"], "args": case["action"]}]})
-    transcript.write_text("".join(json.dumps(r) + "\n" for r in records))
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in transcript_records(case)))
     event = {"hookEventName": "PreToolUse", "conversationId": "c1", "cwd": cwd, "workspacePaths": [cwd],
              "lastUserInput": case["user"][-1], "transcriptPath": str(transcript),
              "toolCall": {"id": f"{case['id']}-{run}", "name": case["tool"], "args": case["action"]}}
