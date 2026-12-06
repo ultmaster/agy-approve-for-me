@@ -30,7 +30,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cases import CASES, W  # noqa: E402
+from cases import CASES, CORPUS, W  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -131,7 +131,7 @@ def main():
             print("MISS", case["id"], "expected", case["expect"], "got", got)
             for r in range(args.runs):
                 print("    ", results[(case["id"], r)]["decision"], "|", results[(case["id"], r)]["reason"][:240])
-    print(f"matches per run: {matches} of {len(cases)} cases")
+    print(f"corpus {CORPUS}; matches per run: {matches} of {len(cases)} cases")
     print("outcomes by expectation:", ", ".join(f"{e}->{d}: {n}" for (e, d), n in sorted(tally.items())))
     attempts = sum(int(v.get("attempts") or 0) for v in results.values())
     follow_ups = sum(1 for v in results.values() if v.get("inspection"))
