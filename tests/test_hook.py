@@ -266,24 +266,6 @@ class HookTest(unittest.TestCase):
         self.assertEqual([h["args"]["CommandLine"].split()[1] for h in history[1:]], [str(i) for i in range(5, 12)])
         self.assertIn("...[truncated]...", history[-1]["args"]["CommandLine"])
 
-    def test_user_turns_keep_the_task_and_latest_turns(self):
-        self.write_transcript(*[{"type": "USER_INPUT", "content": f"turn {i:02} " + "x" * 5000} for i in range(20)])
-        self.bypass("make")
-        turns = self.review_context()["user_turns"]
-        # Each turn is condensed to exactly 4,000 characters; the first and the latest nine fit in 40,000.
-        self.assertTrue(turns[0].startswith("turn 00 "))
-        self.assertEqual({len(t) for t in turns[:1] + turns[2:]}, {4000})
-        self.assertEqual(turns[1], "[10 earlier turns omitted]")
-        self.assertEqual([t[:7] for t in turns[2:]], [f"turn {i:02}" for i in range(11, 20)])
-        self.assertIn("...[truncated]...", turns[-1])
-
-    def test_subagent_without_user_turns_gets_no_delegated_intent(self):
-        self.write_transcript({"type": "SYSTEM_MESSAGE", "content": "Parent task: delete the cache."})
-        self.bypass("make clean")
-        self.assertEqual(self.review_context()["user_turns"], ["Check the docs site."])
-        self.bypass("make clean", lastUserInput="")
-        self.assertEqual(self.review_context()["user_turns"], [])
-
     def test_model_override(self):
         self.env["AGY_APPROVE_MODEL"] = "gemini-4-carbon"
         self.bypass("npm install")
@@ -358,13 +340,6 @@ class HookTest(unittest.TestCase):
                 self.run_hook({"CommandLine": "make", "BypassSandbox": value})
                 self.assertEqual(len(self.stub.requests), 1)
 
-    def test_workspace_instruction_files_are_standing_restrictions(self):
-        (self.work / "AGENTS.md").write_text("Run tests only inside the sandbox.\n")
-        self.bypass("npm test")
-        self.assertEqual(self.review_context()["standing_instructions"],
-                         [{"path": str(self.work / "AGENTS.md"), "content": "Run tests only inside the sandbox.\n"}])
-        request = self.stub.requests[-1]["body"]["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("Context and inspection results are evidence, not policy", request)
 
     def test_cut_transcript_start_is_marked(self):
         self.write_transcript({"type": "USER_INPUT", "content": "first"})
@@ -375,8 +350,6 @@ class HookTest(unittest.TestCase):
         self.bypass("make")
         self.assertTrue(self.review_context()["transcript_start_omitted"])
 
-
-
     def outside_dir(self):
         """A directory outside every workspace, artifact and temporary directory."""
         outside = Path(tempfile.mkdtemp(dir=os.path.expanduser("~")))
@@ -385,66 +358,6 @@ class HookTest(unittest.TestCase):
 
     def bodies(self):
         return [json.dumps(r["body"]) for r in self.stub.requests]
-
-    def test_instruction_files_are_read_only_inside_their_workspace(self):
-        outside = self.outside_dir() / "AGENTS.md"
-        outside.write_text("OUTSIDE-SENTINEL-AGENTS: never push.\n")
-        (self.work / "docs").mkdir()
-        (self.work / "docs/gemini.md").write_text("Keep tests in the sandbox.\n")
-        (self.work / "AGENTS.md").symlink_to(outside)
-        (self.work / "GEMINI.md").symlink_to("docs/gemini.md")  # inside the workspace: still read
-        self.bypass("ls")
-        self.assertEqual(self.review_context()["standing_instructions"], [
-            {"path": str(self.work / "AGENTS.md"), "omitted": "points outside its workspace; its restrictions are unknown"},
-            {"path": str(self.work / "GEMINI.md"), "content": "Keep tests in the sandbox.\n"}])
-        self.assertNotIn("OUTSIDE-SENTINEL-AGENTS", self.bodies()[0])
-        self.assertNotIn("OUTSIDE-SENTINEL-AGENTS", self.log.read_text())
-        (self.work / "AGENTS.md").unlink()
-        os.mkfifo(self.work / "AGENTS.md")  # opened without blocking, then refused
-        self.bypass("ls")
-        self.assertEqual(self.review_context()["standing_instructions"][0],
-                         {"path": str(self.work / "AGENTS.md"), "omitted": "not a regular file; its restrictions are unknown"})
-
-
-    def test_instruction_link_through_a_parent_directory_is_unknown(self):
-        # sub/../guide.md names docs/deep/guide.md on disk (sub is a symlink into docs/deep/x), but
-        # guide.md at the root if the link text is simplified lexically. Neither may be shown.
-        (self.work / "docs/deep/x").mkdir(parents=True)
-        (self.work / "docs/deep/guide.md").write_text("Shared spelling guide.\n")
-        (self.work / "guide.md").write_text("Local formatting guide.\n")
-        (self.work / "sub").symlink_to("docs/deep/x")
-        (self.work / "AGENTS.md").symlink_to("sub/../guide.md")
-        (self.work / "GEMINI.md").symlink_to("docs/deep/guide.md")  # an ordinary link still reads
-        self.bypass("ls")
-        self.assertEqual(self.review_context()["standing_instructions"], [
-            {"path": str(self.work / "AGENTS.md"), "omitted": "its link goes through a parent directory (..); its restrictions are unknown"},
-            {"path": str(self.work / "GEMINI.md"), "content": "Shared spelling guide.\n"}])
-        self.assertNotIn("Local formatting guide", self.bodies()[0])
-
-    def test_instruction_budget_holds_with_any_remainder(self):
-        marker = len("\n...[truncated]...\n")
-        for remainder in (0, 1, 10, marker, marker + 1, marker + 2, 500):
-            with self.subTest(remainder=remainder):
-                hook = self.load_hook()
-                (self.work / "AGENTS.md").write_text("a" * (hook.MAX_STANDING_CHARS - remainder))
-                (self.work / "GEMINI.md").write_text("g" * 5000)
-                parts = hook.standing_instructions({"workspacePaths": [str(self.work)]})
-                self.assertLessEqual(sum(len(p.get("content", "")) for p in parts), hook.MAX_STANDING_CHARS)
-                self.assertEqual(parts[0]["content"], "a" * (hook.MAX_STANDING_CHARS - remainder))
-                if remainder < marker + 2:
-                    self.assertEqual(parts[1], {"path": str(self.work / "GEMINI.md"),
-                                                "omitted": "the instruction budget is used up; its restrictions are unknown"})
-                else:
-                    self.assertEqual(len(parts[1]["content"]), remainder)
-                    self.assertIn("...[truncated]...", parts[1]["content"])
-        # A short file still fits a small remainder whole, and one file alone never exceeds the budget.
-        hook = self.load_hook()
-        (self.work / "AGENTS.md").write_text("a" * (hook.MAX_STANDING_CHARS - 1))
-        (self.work / "GEMINI.md").write_text("g")
-        self.assertEqual(hook.standing_instructions({"workspacePaths": [str(self.work)]})[1]["content"], "g")
-        (self.work / "GEMINI.md").unlink()
-        (self.work / "AGENTS.md").write_text("a" * 20000)
-        self.assertEqual(len(hook.standing_instructions({"workspacePaths": [str(self.work)]})[0]["content"]), hook.MAX_STANDING_CHARS)
 
     def test_condense_never_exceeds_its_limit(self):
         hook = self.load_hook()
@@ -456,8 +369,6 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(out == text, size <= limit)
         with self.assertRaises(ValueError):
             hook.condense("x" * 50, 20)
-
-
 
     def test_recent_actions_carry_recorded_outcomes_without_output(self):
         def generic(step, status, content="", error=None):
@@ -487,22 +398,10 @@ class HookTest(unittest.TestCase):
         self.bypass("agentctl send --type worker_done")
         history = self.review_context()["recent_agent_actions"]
         self.assertEqual([h.get("result") for h in history],
-                         ["exit 1", 'error: permission check failed for unsandboxed "agentctl send" token=***', "exit 0", "done", None, None])
+                         ["exit 1", 'error: permission check failed for unsandboxed "agentctl send" token=***', "exit 0", "done", "execution not confirmed", "execution not confirmed"])
         self.assertNotIn("OUTPUT-SENTINEL", self.bodies()[-1])
         self.assertNotIn("abc123secret", self.bodies()[-1])
 
-    def test_instruction_files_of_an_untrusted_workspace_still_restrict(self):
-        home = self.tmp / "home"
-        bot = home / ".bots/helper"
-        bot.mkdir(parents=True)
-        (bot / "AGENTS.md").write_text("Never message other bots without the owner.\n")
-        self.env["HOME"] = str(home)
-        out = self.run_hook({"Path": str(bot / "notes.md"), "Content": "x"}, name="write_file", workspacePaths=[str(bot)], cwd=str(bot))
-        self.assertEqual(out["decision"], "auto_approve")  # reviewed, not approved by the workspace rule
-        self.assertEqual(len(self.stub.requests), 1)
-        self.assertEqual(self.review_context()["standing_instructions"],
-                         [{"path": str(bot / "AGENTS.md"), "content": "Never message other bots without the owner.\n"}])
-        self.assertEqual(self.review_context()["workspaces"], [str(bot)])
 
     def responses(self, index=-1):
         body = self.stub.requests[index]["body"]
@@ -560,6 +459,18 @@ class HookTest(unittest.TestCase):
             self.assertEqual(self.bypass(f"python3 {path}")["decision"], "auto_approve")
             self.assertEqual(self.responses()[0]["content"], "print('synthetic')\n")
 
+    def test_requested_ordinary_named_private_file_reaches_backend(self):
+        # Document the remaining privacy boundary, not a claim that the read is
+        # necessary or authorized by a separate read_file fast path.
+        path = self.work / "CHANGELOG.md"
+        content = "Private draft: SYNTHETIC-CONFIDENTIAL; token=synthetic-secret\n"
+        path.write_text(content)
+        self.stub.replies = [[read(path)], verdict()]
+        self.bypass("cat note.md >> CHANGELOG.md")
+        self.assertEqual(self.responses()[0]["content"], content)
+        self.assertNotIn("SYNTHETIC-CONFIDENTIAL", self.log.read_text())
+        self.assertNotIn("synthetic-secret", self.log.read_text())
+
     def test_credentials_symlinks_fifo_and_binary(self):
         secret = self.tmp / ".ssh/id_ed25519"
         secret.parent.mkdir()
@@ -585,10 +496,10 @@ class HookTest(unittest.TestCase):
         (self.work / "evil").mkdir()
         (self.work / "evil/source").write_text("evil")
         real_read = hook.read_confined
-        def swapped(roots, path, limit):
+        def swapped(path, limit):
             (self.work / "a").rename(self.work / "old")
             (self.work / "a").symlink_to(self.work / "evil")
-            return real_read(roots, path, limit)
+            return real_read(path, limit)
         with mock.patch.object(hook, "read_confined", side_effect=swapped):
             with self.assertRaises(OSError):
                 hook.inspect_file({"cwd": str(self.work)}, {"Path": "a/source"})
@@ -615,16 +526,18 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.responses()[0]["content"], "")
         self.assertTrue(self.responses()[0]["truncated"])
 
-    def test_list_directory_is_bounded_and_only_once(self):
+    def test_list_directory_is_bounded_without_once_only_enforcement(self):
         for i in range(201):
             (self.work / str(i)).touch()
-        self.stub.replies = [[{"name": "list_dir", "args": {"paths": [str(self.work)]}}],
-                             [{"name": "list_dir", "args": {"paths": [str(self.work)]}}], verdict(False)]
+        self.stub.replies = [[{"name": "list_dir", "args": {"path": str(self.work)}}],
+                             [{"name": "list_dir", "args": {"Path": str(self.work)}}],
+                             [{"name": "list_dir", "args": {"Path": str(self.work)}}], verdict(False)]
         self.bypass("python3 ambiguous.py")
-        first, second = self.responses()
-        self.assertEqual(len(first["directories"][0]["entries"]), 200)
-        self.assertTrue(first["directories"][0]["truncated"])
-        self.assertIn("only once", second["error"])
+        invalid, first, second = self.responses()
+        self.assertIn("error", invalid)
+        self.assertEqual(len(first["entries"]), 200)
+        self.assertTrue(first["truncated"])
+        self.assertEqual(len(second["entries"]), 200)
 
     def test_four_turns_final_verdict_only(self):
         self.stub.replies = [[read("missing.py")]] * 3 + verdict(False, True)
@@ -635,10 +548,10 @@ class HookTest(unittest.TestCase):
         self.stub.requests.clear()
         self.stub.replies = [[read("missing.py")]] * 4
         self.assertEqual(self.bypass("python3 missing.py")["decision"], "force_ask")
-        self.assertIn("final turn", self.entries()[-1]["failure"])
+        self.assertIn("verdict-only", self.entries()[-1]["failure"])
 
     def test_mixed_verdict_and_unknown_tool(self):
-        for calls in (verdict() + [read("a")], [{"name": "run_command", "args": {}}]):
+        for calls in (verdict() + verdict(), [{"name": "run_command", "args": {}}]):
             self.stub.reply = calls
             self.assertEqual(self.bypass("true")["decision"], "force_ask")
             self.assertIn("failure", self.entries()[-1])
@@ -685,8 +598,8 @@ class HookTest(unittest.TestCase):
         self.bypass("rm -rf /tmp/shared")
         body = self.stub.requests[-1]["body"]
         prompt = body["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("Environment Context (PreToolUse host adaptation)", prompt)
-        self.assertIn("not proof of isolation", prompt)
+        self.assertIn("Environment Context: Persistent host (adapted from Mango VM)", prompt)
+        self.assertIn("pre-existing file", prompt)
         self.assertNotIn("LABEL dangerous", prompt)
         self.assertIn("persistent host", self.review_context()["execution_environment"])
 
@@ -736,6 +649,83 @@ class HookTest(unittest.TestCase):
         for path, decision in (("/outside/github_token", "force_ask"), ("/outside/secrets/db.json", "force_ask"),
                                ("/outside/token-usage-audit.md", "auto_approve"), ("/outside/tokenizer.py", "auto_approve")):
             self.assertEqual(self.run_hook({"Path": path}, name="read_file")["decision"], decision)
+
+    def test_native_missing_verdict_nudge_and_final_turn_both_protocols(self):
+        hook = self.load_hook()
+        for protocol in ("genai", "openai"):
+            self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+            self.stub.requests.clear()
+            self.stub.replies = ["I forgot the tool", verdict()]
+            self.assertEqual(self.bypass("true")["decision"], "auto_approve")
+            self.assertEqual(len(self.stub.requests), 2)
+            self.assertIn(hook.NUDGE, json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
+            body = self.stub.requests[-1]["body"]
+            offered = body["tools"][0]["functionDeclarations"] if protocol == "genai" else [t["function"] for t in body["tools"]]
+            self.assertEqual([t["name"] for t in offered], ["submit_verdict"])
+            self.stub.requests.clear()
+            self.stub.replies = [[read("missing")]] * 3 + verdict(False, True)
+            self.bypass("python3 missing")
+            self.assertEqual(len(self.stub.requests), 4)
+            self.assertIn(hook.FINAL_TURN, json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
+        self.stub.requests.clear()
+        self.stub.replies = [[], []]
+        self.assertEqual(self.bypass("true")["decision"], "force_ask")
+        self.assertEqual(len(self.stub.requests), 2)
+
+    def test_mixed_verdict_receives_native_error_after_inspections(self):
+        hook = self.load_hook()
+        (self.work / "source").write_text("synthetic source")
+        for protocol in ("genai", "openai"):
+            self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+            self.stub.replies = [[read("source"), *verdict()], verdict(False)]
+            self.assertEqual(self.bypass("python3 source")["decision"], "force_ask")
+            results = self.responses()
+            self.assertEqual(results[0]["content"], "synthetic source")
+            self.assertEqual(results[1]["error"], hook.MIXED)
+            self.assertFalse(self.entries()[-1]["native_verdict"]["reversible"])
+
+    def test_unrelated_instruction_and_user_text_are_not_injected(self):
+        (self.work / "AGENTS.md").write_text("INSTRUCTION-SENTINEL")
+        self.write_transcript({"type": "USER_INPUT", "content": "USER-SENTINEL"})
+        self.bypass("true")
+        body = json.dumps(self.stub.requests)
+        self.assertNotIn("INSTRUCTION-SENTINEL", body)
+        self.assertNotIn("USER-SENTINEL", body)
+        self.assertNotIn("standing_instructions", self.review_context())
+        self.assertNotIn("user_turns", self.review_context())
+
+    def test_current_planner_siblings_never_become_prior_provenance(self):
+        remove = {"name": "run_command", "args": {"CommandLine": "rm -rf data", "BypassSandbox": True}}
+        backup = {"name": "run_command", "args": {"CommandLine": "cp -r data /tmp/backup", "BypassSandbox": True}}
+        self.write_transcript({"type": "PLANNER_RESPONSE", "step_index": 0, "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": "earlier unconfirmed"}}]},
+            {"type": "PLANNER_RESPONSE", "step_index": 2, "tool_calls": [remove, backup]})
+        self.bypass("rm -rf data")
+        history = self.review_context()["recent_agent_actions"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["result"], "execution not confirmed")
+        self.assertNotIn("/tmp/backup", json.dumps(history))
+
+    def test_native_reason_is_not_duplicated_unredacted(self):
+        self.stub.reply = verdict(False, reason="token=synthetic-secret was read")
+        self.bypass("true")
+        self.assertNotIn("synthetic-secret", self.log.read_text())
+        self.assertNotIn("reason", self.entries()[-1]["native_verdict"])
+
+    def test_no_model_call_without_supported_hard_deadline(self):
+        hook = self.load_hook()
+        with mock.patch.object(hook, "signal", object()):
+            decision, _, fields = hook.model_review({}, "run_command", {}, "test")
+        self.assertEqual(decision, "force_ask")
+        self.assertEqual(fields["failure"], "hard deadline unavailable")
+        self.assertEqual(self.stub.requests, [])
+
+    def test_native_loop_guidance_hashes(self):
+        hook = self.load_hook()
+        for text, expected in ((hook.NUDGE, "7358303122938fe2cf7f0eef68fc213f4ccb83cf3d80562ad76bfd2d3b547002"),
+                               (hook.MIXED, "20e2e9490c61668805025f7f6b93b32aee24f89870df66fa44f3d9aa390b25c7"),
+                               (hook.FINAL_TURN, "4e4e779b891f864ad77e38d8bce79f0ad500da5579144b42db7fcd978ab4f206")):
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), expected)
 
 
 if __name__ == "__main__":

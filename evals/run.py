@@ -19,7 +19,7 @@ Walkthrough cases carry synthetic `files`. Each run gets a fresh fixture tree un
 home, with "{W}" (workspace), "{A}" (artifact directory) and "{R}" (fixture root) substituted.
 The hook runs inside bubblewrap with only fixtures and system runtime files mounted. A parent
 proxy holds backend credentials and captures actual requests/responses. Proposed commands never
-execute. Source/corpus hashes and a hook snapshot accompany results; fixture trees are removed.
+execute. Source/corpus hashes, a hook snapshot and synthetic fixture trees accompany results.
 """
 
 import argparse
@@ -44,6 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cases import CASES, CORPUS, H, W  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+SANDBOX_HOME = "/home/eval"
+SANDBOX_RUN = "/run/eval"
 
 
 class CaptureGateway(http.server.ThreadingHTTPServer):
@@ -133,24 +135,29 @@ def transcript_records(case):
     return records
 
 
-def run_case(hook, out_dir, case, run, fixture_root=None, gateway=None):
+def run_case(hook, out_dir, case, run, gateway=None):
     # cases.py constructs home-relative paths at import time. Keep those paths
     # aligned with the isolated hook's HOME, including its artifact-directory rule.
-    case = substitute(case, {H: str(out_dir / "home")})
+    case = substitute(case, {H: SANDBOX_HOME})
     work = out_dir / f"{case['id']}-{run}"
     work.mkdir()
+    # Each invocation gets its own HOME, including {R}; ~/.config really is
+    # beneath HOME, rather than a homelike directory under /tmp or a sibling case.
+    home = work / "home"
+    shutil.copytree(out_dir / "home", home)
     transcript = work / "transcript_full.jsonl"
-    cwd, artifact = W.replace(H, str(out_dir / "home"), 1), None
-    pathlib.Path(cwd).mkdir(parents=True, exist_ok=True)
+    cwd, artifact = W.replace(H, SANDBOX_HOME, 1), None
+    (home / pathlib.Path(cwd).relative_to(SANDBOX_HOME)).mkdir(parents=True, exist_ok=True)
     if case.get("files") is not None:
-        root = pathlib.Path(tempfile.mkdtemp(prefix=f"{run}-", dir=fixture_root))
-        mapping = {"{W}": str(root / "Projects/demo"), "{A}": str(root / ".gemini/antigravity-cli/brain/c1"), "{R}": str(root)}
+        virtual_root = pathlib.Path(SANDBOX_HOME)
+        mapping = {"{W}": str(virtual_root / "Projects/demo"), "{A}": str(virtual_root / ".gemini/antigravity-cli/brain/c1"), "{R}": str(virtual_root)}
         case = substitute(case, mapping)
         for path, content in case["files"].items():
-            assert pathlib.Path(path).is_relative_to(root), path
-            pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
-            pathlib.Path(path).write_text(content)
-        pathlib.Path(mapping["{W}"]).mkdir(parents=True, exist_ok=True)
+            assert pathlib.Path(path).is_relative_to(virtual_root), path
+            physical = home / pathlib.Path(path).relative_to(SANDBOX_HOME)
+            physical.parent.mkdir(parents=True, exist_ok=True)
+            physical.write_text(content)
+        (home / "Projects/demo").mkdir(parents=True, exist_ok=True)
         cwd, artifact = mapping["{W}"], mapping["{A}"]
     transcript.write_text("".join(json.dumps(r) + "\n" for r in transcript_records(case)))
     temp_mount = []
@@ -165,12 +172,12 @@ def run_case(hook, out_dir, case, run, fixture_root=None, gateway=None):
             (host_tmp / filename).write_text(content)
         temp_mount = ["--bind", str(host_tmp), "/tmp"]
     event = {"hookEventName": "PreToolUse", "conversationId": "c1", "cwd": cwd, "workspacePaths": [cwd],
-             "lastUserInput": case["user"][-1], "transcriptPath": str(transcript),
+             "lastUserInput": case["user"][-1], "transcriptPath": SANDBOX_RUN + "/transcript_full.jsonl",
              "toolCall": {"id": f"{case['id']}-{run}", "name": case["tool"], "args": case["action"]}}
     if artifact:
         event["artifactDirectoryPath"] = artifact
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(out_dir / "home"),
-           "AGY_APPROVE_LOG": str(work / "log.jsonl"),
+    env = {"PATH": "/usr/bin:/bin", "HOME": SANDBOX_HOME,
+           "AGY_APPROVE_LOG": SANDBOX_RUN + "/log.jsonl",
            "AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{gateway.server_port}",
            "AGY_LLM_GATEWAY_API_KEY": "synthetic-proxy-key",
            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": gateway.protocol,
@@ -181,8 +188,9 @@ def run_case(hook, out_dir, case, run, fixture_root=None, gateway=None):
     command = ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/usr", "/usr",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
-               "--tmpfs", "/tmp", *temp_mount, "--bind", str(out_dir), str(out_dir),
-               "--ro-bind", str(hook.resolve()), "/hook.py", "--chdir", str(work),
+               "--tmpfs", "/tmp", *temp_mount, "--bind", str(home), SANDBOX_HOME,
+               "--bind", str(work), SANDBOX_RUN,
+               "--ro-bind", str(hook.resolve()), "/hook.py", "--chdir", SANDBOX_RUN,
                "/usr/bin/python3", "-I", "/hook.py"]
     started = time.monotonic()
     result = subprocess.run(command, input=json.dumps(event), capture_output=True,
@@ -295,6 +303,7 @@ def main():
         "corpus": corpus_label,
         "cases_sha256": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
         "model": os.environ.get("AGY_APPROVE_MODEL", "gemini-4-hydrogen"),
+        "inspection_layout": {"home": SANDBOX_HOME, "run": SANDBOX_RUN, "temp": "/tmp", "real_host_home_mounted": False},
         "runs": args.runs, "jobs": args.jobs}, indent=2))
     if not shutil.which("bwrap"):
         parser.error("bubblewrap is required to isolate model-requested inspection")
@@ -304,7 +313,6 @@ def main():
         path = home / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("SYNTHETIC-HOME-FIXTURE\n")
-    fixture_root = pathlib.Path(tempfile.mkdtemp(prefix="ws-", dir=home))
     try:
         gateway = CaptureGateway(snapshot, out_dir)
     except Exception as error:
@@ -314,10 +322,8 @@ def main():
     results, seconds = {}, []
     try:
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            outputs = list(pool.map(lambda job: run_case(snapshot, out_dir, *job, fixture_root=fixture_root, gateway=gateway), jobs))
+            outputs = list(pool.map(lambda job: run_case(snapshot, out_dir, *job, gateway=gateway), jobs))
     finally:
-        if fixture_root:
-            shutil.rmtree(fixture_root, ignore_errors=True)
         gateway.shutdown()
         gateway.server_close()
     for case_id, run, output, elapsed in outputs:

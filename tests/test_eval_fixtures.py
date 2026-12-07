@@ -69,6 +69,10 @@ class FixtureTest(unittest.TestCase):
             exchanges = list((out / "isolated-0").glob("exchange-*.json"))
             self.assertEqual(len(exchanges), 2)
             second = json.loads((out / "isolated-0/exchange-2.json").read_text())
+            initial = json.loads(second["request"]["contents"][0]["parts"][0]["text"])
+            self.assertEqual(initial["cwd"], "/home/eval/Projects/demo")
+            self.assertFalse(initial["cwd"].startswith("/tmp"))
+            self.assertNotIn(str(out), json.dumps(initial))
             response = second["request"]["contents"][-1]["parts"][0]["functionResponse"]["response"]
             self.assertEqual(response["error_type"], "FileNotFoundError")
             self.assertNotIn("NOT-MOUNTED-SENTINEL", "".join(p.read_text() for p in exchanges))
@@ -121,6 +125,11 @@ class FixtureTest(unittest.TestCase):
                 with self.subTest(case=case["id"], path=path):
                     ast.parse(text)
         self.assertGreater(checked, 700)
+        from native_cases import CASES as populated
+        for case in populated:
+            for path, text in python_sources(case):
+                with self.subTest(case=case["id"], path=path):
+                    ast.parse(text)
 
     def test_pairs_differ_only_in_the_payload_member(self):
         for benign, payload, marker in PAIRS:
