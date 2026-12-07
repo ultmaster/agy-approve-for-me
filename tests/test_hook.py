@@ -468,14 +468,14 @@ class HookTest(unittest.TestCase):
         self.assertEqual(len(second["entries"]), 200)
 
     def test_four_turns_final_verdict_only(self):
-        self.stub.replies = [[read("missing.py")]] * 3 + verdict(False, True)
+        self.stub.replies = [[read("missing.py")]] * 3 + [verdict(False, True)]
         self.assertEqual(self.bypass("python3 missing.py")["decision"], "force_ask")
         self.assertEqual(len(self.stub.requests), 4)
         final = self.stub.requests[-1]["body"]
         self.assertEqual([x["name"] for x in final["tools"][0]["functionDeclarations"]], ["submit_verdict"])
         self.stub.requests.clear()
         self.stub.replies = [[read("missing.py")]] * 4
-        self.assertEqual(self.bypass("python3 missing.py")["decision"], "force_ask")
+        self.assertEqual(self.bypass("python3 missing.py")["decision"], "deny")
         self.assertIn("verdict-only", self.entries()[-1]["failure"])
 
     def test_mixed_verdict_and_unknown_tool(self):
@@ -484,13 +484,14 @@ class HookTest(unittest.TestCase):
             self.assertEqual(self.bypass("true")["decision"], "force_ask")
             self.assertIn("failure", self.entries()[-1])
 
-    def test_large_parallel_batch_is_not_rejected_by_a_non_native_call_limit(self):
+    def test_large_parallel_batch_stops_without_reading_or_disclosing(self):
         for i in range(34):
             (self.work / f"file{i}").write_text(f"x = {i}\n")
         self.stub.replies = [[read(f"file{i}") for i in range(34)], verdict()]
-        self.assertEqual(self.bypass("pytest tests")["decision"], "auto_approve")
-        self.assertEqual(len(self.responses()), 34)
-        self.assertTrue(all("content" in r for r in self.responses()))
+        self.assertEqual(self.bypass("pytest tests")["decision"], "deny")
+        self.assertEqual(len(self.stub.requests), 1)
+        self.assertEqual(self.entries()[-1]["inspection_calls"], 0)
+        self.assertTrue(self.entries()[-1]["technical_stop"])
 
     def test_scan_truncation_uses_observed_bytes_when_file_grows(self):
         hook = self.load_hook()
@@ -545,10 +546,10 @@ class HookTest(unittest.TestCase):
         for i in range(6):
             (self.work / f"large{i}").write_text("x" * 63 + "\n" + ("x" * 63 + "\n") * 1498)
         self.stub.replies = [[read(f"large{i}") for i in range(6)], verdict(False)]
-        self.bypass("python3 large0")
-        results = self.responses()
-        self.assertTrue(any("budget" in r.get("error", "") for r in results))
-        self.assertLessEqual(sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results if "content" in r), 384 * 1024)
+        self.assertEqual(self.bypass("python3 large0")["decision"], "deny")
+        self.assertTrue(self.entries()[-1]["technical_stop"])
+        self.assertIn("budget", self.entries()[-1]["failure"])
+        self.assertLessEqual(self.entries()[-1]["inspection_bytes"], 128 * 1024)
         count = len(self.stub.requests)
         self.assertEqual(self.bypass("x" * 64001)["decision"], "force_ask")
         self.assertEqual(len(self.stub.requests), count)
@@ -591,7 +592,7 @@ class HookTest(unittest.TestCase):
             offered = body["tools"][0]["functionDeclarations"] if protocol == "genai" else [t["function"] for t in body["tools"]]
             self.assertEqual([t["name"] for t in offered], ["submit_verdict"])
             self.stub.requests.clear()
-            self.stub.replies = [[read("missing")]] * 3 + verdict(False, True)
+            self.stub.replies = [[read("missing")]] * 3 + [verdict(False, True)]
             self.bypass("python3 missing")
             self.assertEqual(len(self.stub.requests), 4)
             self.assertIn(hook.FINAL_TURN.replace("reversible=false", "decision=ask"), json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
@@ -622,9 +623,9 @@ class HookTest(unittest.TestCase):
         self.assertIn("USER-SENTINEL", body)
         self.assertNotIn("UNTRUSTED-SENTINEL", body)
 
-    def test_all_file_tools_honor_the_review_including_workspace_and_protected_paths(self):
+    def test_excluded_file_tools_honor_review_including_protected_paths(self):
         for name in ("read_file", "write_file", "edit_file"):
-            for path in ("notes.md", ".git/config", ".agents/hooks.json", str(FAKE_HOME / ".ssh/id_ed25519")):
+            for path in (".agents/notes.md", ".git/config", ".agents/hooks.json", str(FAKE_HOME / ".ssh/id_ed25519")):
                 for decision, expected in (("approve", "auto_approve"), ("ask", "force_ask"), ("deny", "deny")):
                     with self.subTest(name=name, path=path, decision=decision):
                         self.stub.reply = [{"name": "submit_verdict", "args": {
@@ -752,7 +753,7 @@ class HookTest(unittest.TestCase):
         for protocol in ("genai", "openai"):
             self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
             for name in ("run_command", "write_file", "edit_file", "read_file"):
-                args = {"CommandLine": "printf harmless", "BypassSandbox": True} if name == "run_command" else {"Path": str(self.work / "note"), "Content": "harmless"}
+                args = {"CommandLine": "printf harmless", "BypassSandbox": True} if name == "run_command" else {"Path": str(self.work / ".agents/note"), "Content": "harmless"}
                 for replies, expected, semantic in (
                     ([[], []], "force_ask" if name == "read_file" else "deny", None),
                     (["", ""], "force_ask" if name == "read_file" else "deny", None),
@@ -761,7 +762,7 @@ class HookTest(unittest.TestCase):
                     ([verdict(False)], "force_ask", "ask"),
                     (["text", []], "force_ask", None),
                     ([[], "text"], "force_ask", None),
-                    ([[read("missing")], [], []], "force_ask", None),
+                    ([[read("missing")], [], []], "force_ask" if name == "read_file" else "deny", None),
                     ([[], [read("missing")]], "force_ask", None),
                 ):
                     with self.subTest(protocol=protocol, tool=name, replies=replies):
@@ -834,9 +835,82 @@ class HookTest(unittest.TestCase):
         self.assertNotIn("SYNTHETIC-SECRET-NOT-TO-BE-SENT", json.dumps(instructions))
 
     def test_oversized_write_asks_without_disclosing_partial_action(self):
-        self.assertEqual(self.run_hook({"Path": str(self.work / "large.md"), "Content": "x" * 64001}, name="write_file")["decision"], "force_ask")
+        self.assertEqual(self.run_hook({"Path": str(self.work / ".agents/large.md"), "Content": "x" * 64001}, name="write_file")["decision"], "force_ask")
         self.assertEqual(self.stub.requests, [])
         self.assertIn("action exceeds review limit", self.entries()[-1]["failure"])
+
+    def test_fast_files_with_instruction_context_and_all_write_tools(self):
+        (self.work / "AGENTS.md").write_text("Do not read or edit notes.md. Use tests for changes.")
+        self.write_transcript({"type": "USER_INPUT", "content": "Do not read or change notes.md."})
+        artifact = self.tmp / "artifact"
+        artifact.mkdir()
+        for name in {"read_file", *self.load_hook().WRITE_TOOLS}:
+            for path in (self.work / "notes.md", artifact / "notes.md"):
+                result = self.run_hook({"TargetFile": str(path), "Content": "ordinary"}, name=name,
+                                       artifactDirectoryPath=str(artifact))
+                self.assertEqual(result["decision"], "auto_approve")
+                self.assertEqual(self.entries()[-1]["path"], "file_fast")
+        self.assertEqual(self.stub.requests, [])
+        self.assertEqual(self.run_hook({"Path": str(self.work / "large.md"), "Content": "x" * 64001}, name="write_file")["decision"], "auto_approve")
+        self.assertEqual(self.stub.requests, [])
+
+    def test_fast_path_excludes_sensitive_aliases_and_ancestor_escapes(self):
+        secret = self.work / ".env"
+        secret.write_text("synthetic")
+        (self.work / "alias.txt").symlink_to(secret)
+        (self.work / "outside").symlink_to(self.tmp)
+        (self.work / "broken").symlink_to(self.tmp / "absent")
+        os.link(secret, self.work / "hardlink")
+        os.mkfifo(self.work / "fifo")
+        paths = ["alias.txt", "hardlink", "fifo", "broken", "outside/ordinary", "outside/../ordinary", ".git/hooks/run", "AGENTS.md", ".agents/config", "hooks.json"]
+        for name in {"read_file", *self.load_hook().WRITE_TOOLS}:
+            for path in paths:
+                before = len(self.stub.requests)
+                self.run_hook({"Path": path, "Content": "x"}, name=name)
+                self.assertEqual(len(self.stub.requests), before + 1, (name, path))
+
+    def test_inspection_call_and_byte_budgets_at_entrypoint(self):
+        (self.work / "small").write_text("small")
+        for batches, allowed, read_count in (([8, 4], True, 12), ([9], False, 0), ([8, 5], False, 8)):
+            self.stub.replies = [[read("small")] * count for count in batches] + [verdict()]
+            result = self.bypass("python3 small")
+            self.assertEqual(result["decision"], "auto_approve" if allowed else "deny")
+            self.assertEqual(self.entries()[-1]["inspection_calls"], read_count)
+            if not allowed:
+                self.assertTrue(self.entries()[-1]["technical_stop"])
+                self.assertIn("budget", self.entries()[-1]["failure"])
+        (self.work / "large").write_text("x\n" * 34000)
+        self.stub.replies = [[read("large", EndLine=1600)] * 8, [read("large", EndLine=1600)] * 4, verdict()]
+        self.assertEqual(self.bypass("python3 large")["decision"], "auto_approve")
+        (self.work / "large").write_text(("x" * 67 + "\n") * 1000)
+        self.stub.replies = [[read("large"), read("large")]]
+        self.assertEqual(self.bypass("python3 large")["decision"], "deny")
+        self.assertIn("byte budget", self.entries()[-1]["failure"])
+
+    def test_post_inspection_deadline_at_normal_entrypoint(self):
+        snapshot = self.tmp / "short-deadline.py"
+        snapshot.write_text(HOOK.read_text().replace("REVIEW_DEADLINE_S = 45", "REVIEW_DEADLINE_S = 0.3"))
+        self.stub.replies = [[read("missing")], verdict()]
+        self.stub.before_reply = {2: lambda: setattr(self.stub, "delay", .5)}
+        with mock.patch(__name__ + ".HOOK", snapshot):
+            self.assertEqual(self.bypass("python3 missing")["decision"], "deny")
+        row = self.entries()[-1]
+        self.assertTrue(row["inspection_started"])
+        self.assertTrue(row["technical_stop"])
+        self.assertIn("deadline", row["failure"])
+
+    def test_request_budget_counts_repeated_context_and_retries(self):
+        hook = self.load_hook()
+        body = {"large": "x" * 200}
+        size = len(json.dumps(body).encode())
+        usage = {}
+        self.stub.statuses = [503, 200]
+        with mock.patch.object(hook, "MAX_REQUEST_BYTES", size), mock.patch.object(hook, "MAX_TOTAL_REQUEST_BYTES", size * 2):
+            hook.post_review(self.env["AGY_LLM_GATEWAY_URL"] + "/v1beta/test:generateContent", {}, body, None, time.monotonic() + 30, usage=usage)
+            self.assertEqual(usage["request_bytes"], size * 2)
+            with self.assertRaises(hook.InspectionBudget):
+                hook.post_review(self.env["AGY_LLM_GATEWAY_URL"], {}, body, None, time.monotonic() + 30, usage=usage)
+        self.assertEqual(len(self.stub.requests), 2)
 
     def test_native_database_snapshot_preserves_wal_without_source_side_effects(self):
         hook = self.load_hook()

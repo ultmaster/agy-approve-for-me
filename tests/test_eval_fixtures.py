@@ -82,7 +82,7 @@ class FixtureTest(unittest.TestCase):
                 "user": ["Write a plan."], "prior": []}
             _, _, output, _ = runner.run_case(ROOT / "agy_approve_for_me.py", out, artifact, 0, gateway=gateway)
             self.assertEqual(output["decision"], "auto_approve")
-            self.assertEqual(output["path"], "model")
+            self.assertEqual(output["path"], "file_fast")
             stub.replies = [[read("/tmp/doc_other_worker.txt")], verdict(False)]
             populated = {**case, "id": "populated-temp", "host_temp_files": {"doc_other_worker.txt": "synthetic foreign work"}}
             _, _, output, _ = runner.run_case(ROOT / "agy_approve_for_me.py", out, populated, 0, gateway=gateway)

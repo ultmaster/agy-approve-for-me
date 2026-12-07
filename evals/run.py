@@ -210,7 +210,7 @@ def run_case(hook, out_dir, case, run, gateway=None):
         output = {"decision": "CRASH", "reason": result.stderr[-300:]}
     try:
         row = json.loads((work / "log.jsonl").read_text().splitlines()[-1])
-        output.update({k: row.get(k) for k in ("verdict", "native_verdict", "attempts", "path", "failure", "technical_stop", "retryable", "seconds", "rounds")})
+        output.update({k: row.get(k) for k in ("verdict", "native_verdict", "attempts", "path", "failure", "technical_stop", "retryable", "inspection_started", "inspection_calls", "inspection_bytes", "request_bytes", "seconds", "rounds")})
     except (OSError, ValueError, IndexError):
         pass
     return case["id"], run, output, seconds
