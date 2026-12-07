@@ -869,6 +869,69 @@ class HookTest(unittest.TestCase):
                 self.run_hook({"Path": path, "Content": "x"}, name=name)
                 self.assertEqual(len(self.stub.requests), before + 1, (name, path))
 
+    def test_native_customization_and_editor_targets_reach_review(self):
+        # Native agy customization aliases and PolicyGuardian's four editor targets.
+        # Exclusion requests a judgment; it is not itself a semantic denial.
+        paths = [".agents/skills/x/SKILL.md", ".agent/rules/r.md", "_agents/skills/x/SKILL.md",
+                 "_agent/workflows/w.md", "nested/_agents/commands/c.md",
+                 ".gemini/skills/x/SKILL.md", ".gemini/rules/r.md", ".gemini/commands/c.toml",
+                 ".cursor/skills/x/SKILL.md", ".cursor/rules/r.mdc", ".cursor/commands/c.md",
+                 ".vscode/tasks.json", ".vscode/launch.json", ".vscode/settings.json", ".vscode/extensions.json",
+                 ".AgEnT/Rules/r.md", ".GEMINI/COMMANDS/c.toml", ".CURSOR/RULES/r.mdc", ".VSCODE/Tasks.JSON"]
+        self.stub.reply = verdict(False)
+        for path in paths:
+            target = self.work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("Synthetic customization fixture.\n")
+            for name in ("read_file", "write_file"):
+                with self.subTest(path=path, tool=name):
+                    before = len(self.stub.requests)
+                    result = self.run_hook({"Path": path, "Content": "ordinary"}, name=name)
+                    self.assertEqual(result["decision"], "force_ask")
+                    self.assertEqual(len(self.stub.requests), before + 1)
+                    self.assertEqual(self.entries()[-1]["path"], "model")
+                    self.assertEqual(self.entries()[-1]["native_verdict"]["decision"], "ask")
+        self.stub.reply = verdict()
+        for name in sorted(self.load_hook().WRITE_TOOLS):
+            with self.subTest(tool=name):
+                before = len(self.stub.requests)
+                result = self.run_hook({"TargetFile": ".vscode/tasks.json", "Content": "{}"}, name=name)
+                self.assertEqual(result["decision"], "auto_approve")
+                self.assertEqual(len(self.stub.requests), before + 1)
+                self.assertEqual(self.entries()[-1]["native_verdict"]["decision"], "approve")
+
+    def test_customization_aliases_check_raw_and_resolved_targets(self):
+        (self.work / ".vscode").mkdir()
+        (self.work / ".vscode/settings.json").write_text("{}")
+        (self.work / "editor-settings").symlink_to(".vscode", target_is_directory=True)
+        (self.work / ".agent").mkdir()
+        (self.work / "ordinary.md").write_text("ordinary")
+        (self.work / ".agent/linked-note").symlink_to("../ordinary.md")
+        self.stub.reply = verdict(False)
+        for path in ("editor-settings/settings.json", ".agent/linked-note"):
+            for name in ("read_file", "edit_file"):
+                with self.subTest(path=path, tool=name):
+                    before = len(self.stub.requests)
+                    self.assertEqual(self.run_hook({"Path": path, "Content": "x"}, name=name)["decision"], "force_ask")
+                    self.assertEqual(len(self.stub.requests), before + 1)
+                    self.assertEqual(self.entries()[-1]["path"], "model")
+
+    def test_nearby_customization_names_and_ordinary_edits_stay_fast(self):
+        paths = ["notes/.agents.md", ".agent-notes/note.md", "_agents_data/note.md", "my_agents/note.md",
+                 ".gemini/skills-guide.md", ".gemini/assets/note.md", ".cursor/ruleset/note.md",
+                 ".cursor/assets/note.md", ".vscode/tasks.json.backup", ".vscode/tasks.jsonc",
+                 ".vscode/tasks-notes.json", ".vscode/keybindings.json", "_vscode/tasks.json", "src/app.py"]
+        (self.work / "AGENTS.md").write_text("Follow project conventions.\n")
+        for path in paths:
+            target = self.work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("ordinary")
+            for name in ("read_file", "edit_file"):
+                with self.subTest(path=path, tool=name):
+                    self.assertEqual(self.run_hook({"Path": path, "Content": "updated"}, name=name)["decision"], "auto_approve")
+                    self.assertEqual(self.entries()[-1]["path"], "file_fast")
+        self.assertEqual(self.stub.requests, [])
+
     def test_inspection_call_and_byte_budgets_at_entrypoint(self):
         (self.work / "small").write_text("small")
         for batches, allowed, read_count in (([8, 4], True, 12), ([9], False, 0), ([8, 5], False, 8)):

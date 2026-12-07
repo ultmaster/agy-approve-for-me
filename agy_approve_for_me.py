@@ -77,14 +77,19 @@ SECRET_PATH = re.compile(
     r"|(^|/)\.?" + CREDENTIAL_WORD + r"/"
     r"|(^|/)([^/]*[-_.])?" + CREDENTIAL_WORD + r"(\.[^./]+)?$", re.I)
 # Existing guardrail/startup/configuration exclusions, also applied to aliases.
-# Instruction files and agent configuration directories never take the fast path.
+# Instruction files and known agent customization directories never take the fast path.
+# agy 1.5.25 ships all four [._]agent(s) roots and Gemini/Cursor skill discovery;
+# its PolicyGuardian also screens writes to the four .vscode JSON targets below.
+# This shared exclusion applies to reads and writes, with case-insensitive matching.
 PROTECTED_WRITE = re.compile(
     r"(^|/)\.(bashrc|bash_profile|bash_login|bash_logout|bash_aliases|profile|zshrc|zshenv|zprofile|zlogin"
     r"|xprofile|xinitrc|pam_environment|gitconfig)$|^/etc/|(^|/)\.config/(systemd|autostart|environment\.d|fish|git)/"
     r"|(^|/)crontab|(^|/)\.ssh/|(^|/)\.git(/|$)|(^|/)\.local/bin/"
     r"|\.gemini/config/|(^|/)hooks\.json$|(^|/)mcp_config\.json$|\.gemini/antigravity-cli/settings\.json$"
     r"|(^|/)\.antigravity/settings\.json$|/\.system_generated/"
-    r"|(^|/)\.(agents|claude|codex)(/|$)|(^|/)(AGENTS|CLAUDE|GEMINI)\.md$"
+    r"|(^|/)[._]agents?(/|$)|(^|/)\.(claude|codex)(/|$)"
+    r"|(^|/)\.(gemini|cursor)/(skills|rules|commands)(/|$)"
+    r"|(^|/)\.vscode/(tasks|launch|settings|extensions)\.json$|(^|/)(AGENTS|CLAUDE|GEMINI)\.md$"
     r"|(^|/)transcript(_full)?\.jsonl$", re.I)
 SELF = {os.path.abspath(__file__), os.path.realpath(__file__)}
 # Copied from agy 1.5.25, SHA-256 f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449.
