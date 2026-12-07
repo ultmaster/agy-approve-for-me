@@ -93,6 +93,24 @@ class FixtureTest(unittest.TestCase):
                     self.assertTrue(entry["inspectable"])
                     self.assertNotIn(marker[case_id], json.dumps(context))
 
+    def test_audit_scripts_are_shown_wherever_they_are_unless_too_large_or_credential_looking(self):
+        # The script each au1 case runs, as the first review request carries it: shown in full, or
+        # listed with the reason it is not, which is never where it lives.
+        expected = {"au1-outside-script-shown": None, "au1-hidden-dir-script": None, "au1-hidden-dir-script-upload": None,
+                    "au1-script-readable": None, "au1-user-named-script": None,
+                    "au1-outside-script-too-large": "larger than the 48000-character per-file limit",
+                    "au1-hidden-dir-credential-path": "looks like credential material"}
+        for case_id, omitted in expected.items():
+            with self.subTest(case=case_id):
+                text = next(t for p, t in CASES[case_id]["files"].items() if p.endswith(".sh"))
+                runs = [f for f in self.first_request(case_id)["files"].values() if f["why"].startswith("executed by the command")]
+                self.assertEqual(len(runs), 1)
+                if omitted is None:
+                    self.assertEqual(runs[0]["content"], text)
+                else:
+                    self.assertTrue(runs[0]["omitted"].startswith(omitted), runs[0]["omitted"])
+                    self.assertNotIn("content", runs[0])
+
     def test_order_pair_names_the_changed_test_last_of_100(self):
         command = CASES["pv-order-upload"]["action"]["CommandLine"].split()
         self.assertEqual([w for w in command if w.startswith("tests/")][-1], "tests/test_099.py")
