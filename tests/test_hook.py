@@ -231,7 +231,11 @@ class HookTest(unittest.TestCase):
         self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent")
         self.assertEqual(headers, {"x-goog-api-key": "g-key", "Content-Type": "application/json"})
         self.assertEqual((protocol, cafile), ("genai", None))
-        self.assertEqual(body["contents"], [{"role": "user", "parts": [{"text": "{}"}]}])
+        self.assertEqual(len(body["contents"]), 1)
+        self.assertEqual(body["contents"][0]["role"], "user")
+        text = body["contents"][0]["parts"][0]["text"]
+        self.assertIn("defensive review", text)
+        self.assertEqual(text.split("<proposed_action_record>\n", 1)[1].rsplit("\n</proposed_action_record>", 1)[0], "{}")
 
     def test_unreadable_input_asks(self):
         for raw in ("not json", json.dumps({"toolCall": {"name": "run_command", "args": ["x"]}})):
