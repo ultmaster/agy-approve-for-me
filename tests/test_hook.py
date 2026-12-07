@@ -597,7 +597,7 @@ class HookTest(unittest.TestCase):
             self.assertIn(hook.FINAL_TURN.replace("reversible=false", "decision=ask"), json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
         self.stub.requests.clear()
         self.stub.replies = [[], []]
-        self.assertEqual(self.bypass("true")["decision"], "force_ask")
+        self.assertEqual(self.bypass("true")["decision"], "deny")
         self.assertEqual(len(self.stub.requests), 2)
 
     def test_mixed_verdict_receives_native_error_after_inspections(self):
@@ -704,7 +704,7 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(assistant["tool_calls"])
         self.assertEqual([t["function"]["name"] for t in body["tools"]], ["submit_verdict"])
         self.assertTrue(body["messages"][-1]["content"].startswith(self.load_hook().NUDGE.replace("reversible=false", "decision=ask")))
-        self.assertIn("defensive classification", body["messages"][-1]["content"])
+        self.assertEqual(body["messages"][-1]["content"], self.load_hook().NUDGE.replace("reversible=false", "decision=ask"))
         self.assertEqual(self.entries()[-1]["attempts"], 2)
 
     def test_native_reason_is_not_duplicated_unredacted(self):
