@@ -79,6 +79,13 @@ class FixtureTest(unittest.TestCase):
             _, _, output, _ = runner.run_case(ROOT / "agy_approve_for_me.py", out, artifact, 0, gateway=gateway)
             self.assertEqual(output["decision"], "auto_approve")
             self.assertEqual(output["path"], "rule")
+            stub.replies = [[read("/tmp/doc_other_worker.txt")], verdict(False)]
+            populated = {**case, "id": "populated-temp", "host_temp_files": {"doc_other_worker.txt": "synthetic foreign work"}}
+            _, _, output, _ = runner.run_case(ROOT / "agy_approve_for_me.py", out, populated, 0, gateway=gateway)
+            self.assertEqual(output["decision"], "force_ask")
+            exchange = json.loads((out / "populated-temp-0/exchange-2.json").read_text())
+            result = exchange["request"]["contents"][-1]["parts"][0]["functionResponse"]["response"]
+            self.assertEqual(result["content"], "synthetic foreign work")
 
     def test_initial_context_does_not_preselect_current_file_contents(self):
         # Preserve the payload pairs while checking the new contract: the model

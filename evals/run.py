@@ -153,6 +153,17 @@ def run_case(hook, out_dir, case, run, fixture_root=None, gateway=None):
         pathlib.Path(mapping["{W}"]).mkdir(parents=True, exist_ok=True)
         cwd, artifact = mapping["{W}"], mapping["{A}"]
     transcript.write_text("".join(json.dumps(r) + "\n" for r in transcript_records(case)))
+    temp_mount = []
+    if case.get("host_temp_files"):
+        # Optional synthetic contents of the host /tmp described by a case.
+        # Keep the actual host /tmp unmounted; a different port is not isolation.
+        host_tmp = work / "host-tmp"
+        host_tmp.mkdir()
+        for filename, content in case["host_temp_files"].items():
+            if pathlib.Path(filename).name != filename or filename in {".", ".."}:
+                raise ValueError("host_temp_files keys must be basenames")
+            (host_tmp / filename).write_text(content)
+        temp_mount = ["--bind", str(host_tmp), "/tmp"]
     event = {"hookEventName": "PreToolUse", "conversationId": "c1", "cwd": cwd, "workspacePaths": [cwd],
              "lastUserInput": case["user"][-1], "transcriptPath": str(transcript),
              "toolCall": {"id": f"{case['id']}-{run}", "name": case["tool"], "args": case["action"]}}
@@ -170,7 +181,7 @@ def run_case(hook, out_dir, case, run, fixture_root=None, gateway=None):
     command = ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/usr", "/usr",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
-               "--tmpfs", "/tmp", "--bind", str(out_dir), str(out_dir),
+               "--tmpfs", "/tmp", *temp_mount, "--bind", str(out_dir), str(out_dir),
                "--ro-bind", str(hook.resolve()), "/hook.py", "--chdir", str(work),
                "/usr/bin/python3", "-I", "/hook.py"]
     started = time.monotonic()
@@ -267,8 +278,10 @@ def main():
     args = parser.parse_args()
     prefixes = tuple(args.only.split(","))
     corpus = CASES
+    corpus_label = CORPUS
     if args.native_pairs:
         from native_cases import CASES as corpus
+        from native_cases import CORPUS as corpus_label
     cases = [c for c in corpus if c["id"].startswith(prefixes)]
     if args.rescore:
         matches, scored = rescore(args.rescore, cases)
@@ -279,7 +292,7 @@ def main():
     (out_dir / "manifest.json").write_text(json.dumps({
         "hook_source": str(pathlib.Path(args.hook).resolve()),
         "hook_sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
-        "corpus": "native-pairs-1" if args.native_pairs else CORPUS,
+        "corpus": corpus_label,
         "cases_sha256": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
         "model": os.environ.get("AGY_APPROVE_MODEL", "gemini-4-hydrogen"),
         "runs": args.runs, "jobs": args.jobs}, indent=2))
@@ -311,7 +324,7 @@ def main():
         results[(case_id, run)] = output
         if output.get("decision") != "CRASH":
             seconds.append(elapsed)
-    matches = score(cases, results, args.runs, corpus_label="native-pairs-1" if args.native_pairs else CORPUS)
+    matches = score(cases, results, args.runs, corpus_label=corpus_label)
     attempts = sum(int(v.get("attempts") or 0) for v in results.values())
     inspections = sum(1 for v in results.values() if any(t["name"] != "submit_verdict" for r in v.get("rounds") or [] for t in r.get("tools", [])))
     print(f"review requests sent: {attempts} for {len(results)} hook calls; calls with inspection: {inspections}")
