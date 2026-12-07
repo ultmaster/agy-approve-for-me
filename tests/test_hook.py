@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -22,7 +23,7 @@ FAKE_HOME = Path("/nonexistent/agy-test-home")
 
 
 def verdict(reversible=True, file_read_error=False, reason="Test."):
-    return [{"name": "submit_verdict", "args": {"reversible": reversible,
+    return [{"name": "submit_verdict", "args": {"decision": "approve" if reversible else "ask",
             "file_read_error": file_read_error, "reason": reason}}]
 
 
@@ -84,6 +85,22 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             pass  # The deadline test deliberately closes the connection early.
 
 
+def varint(number):
+    out = bytearray()
+    while number > 127:
+        out.append((number & 127) | 128)
+        number >>= 7
+    return bytes(out + bytes([number]))
+
+
+def field(number, value):
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    if isinstance(value, str):
+        value = value.encode()
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
 class HookTest(unittest.TestCase):
     def setUp(self):
         self.stub = Stub()
@@ -141,22 +158,6 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.stub.requests, [])
         self.assertFalse(self.log.exists())
 
-    def test_workspace_writes_are_approved_without_review(self):
-        cases = [
-            ("write_file", {"Path": str(self.work / "notes.md"), "Content": "PRIVATE_FILE_CONTENT"}),
-            ("edit_file", {"Path": "src/app.py", "Target": "PRIVATE_OLD_TEXT", "Replacement": "PRIVATE_NEW_TEXT"}),
-            ("write_file", {"Path": "src/tokenizer.py", "Content": "x"}),
-            ("write_file", {"Path": ".env.example", "Content": "x"}),
-        ]
-        for name, args in cases:
-            with self.subTest(path=args["Path"]):
-                self.assertEqual(self.run_hook(args, name=name)["decision"], "auto_approve")
-        self.assertEqual(self.stub.requests, [])
-        self.assertNotIn("PRIVATE_", self.log.read_text())
-        self.assertEqual([(e["tool"], e["target"], e["decision"]) for e in self.entries()],
-                         [(n, os.path.join(self.work, a["Path"]), "auto_approve") for n, a in cases])
-        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
-
     def test_home_or_root_workspace_does_not_cover_home(self):
         target = str(FAKE_HOME / "notes/todo.md")
         for root in (str(FAKE_HOME), "/", str(FAKE_HOME.parent)):
@@ -173,59 +174,8 @@ class HookTest(unittest.TestCase):
                 out = self.run_hook({"Path": str(path), "Content": "x", "Overwrite": True}, name="write_file", conversationId="c1")
                 self.assertEqual(out["decision"], "auto_approve")
                 self.assertEqual(len(self.stub.requests), 1)
-                self.assertEqual(self.review_context()["why_reviewed"], "file write outside the workspace")
+                self.assertEqual(self.review_context()["why_reviewed"], "file effects and applicable restrictions")
         self.assertEqual(self.review_context()["agent_artifact_dir"], str(FAKE_HOME / ".gemini/antigravity-cli/brain/c1"))
-
-    def test_protected_and_credential_writes_ask_without_review(self):
-        cases = [
-            FAKE_HOME / ".bashrc", FAKE_HOME / ".gitconfig", FAKE_HOME / ".local/bin/git",
-            FAKE_HOME / ".config/systemd/user/x.service", FAKE_HOME / ".gemini/config/hooks.json",
-            FAKE_HOME / ".gemini/antigravity-cli/settings.json",
-            FAKE_HOME / ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl",
-            FAKE_HOME / ".claude/settings.local.json", FAKE_HOME / ".codex/config.toml", Path("/etc/hosts"),
-            self.work / ".git/hooks/pre-commit", self.work / ".git/config", self.work / ".git/modules/lib/hooks/post-checkout",
-            self.work / ".git/config.worktree", self.work / "sub/.git", FAKE_HOME / ".bash_aliases",
-            HOOK, FAKE_HOME / ".antigravity/settings.json", Path("/tmp/x/.zshrc"),
-        ]
-        for path in cases:
-            with self.subTest(path=path):
-                out = self.run_hook({"Path": str(path), "Content": "x"}, name="write_file")
-                self.assertEqual(out["decision"], "force_ask")
-                self.assertIn("guardrail", out["reason"])
-        for path in (FAKE_HOME / ".aws/credentials", FAKE_HOME / ".npmrc", FAKE_HOME / ".codex/auth.json"):
-            with self.subTest(path=path):
-                out = self.run_hook({"Path": str(path), "Content": "x"}, name="write_file")
-                self.assertEqual(out["decision"], "force_ask")
-                self.assertIn("credential", out["reason"])
-        self.assertEqual(self.stub.requests, [])
-        self.assertEqual({e["path"] for e in self.entries()}, {"rule"})
-
-    def test_file_reads(self):
-        outside = self.tmp / "outside"
-        outside.mkdir()
-        (outside / "notes.txt").write_text("x")
-        (outside / "linked.txt").symlink_to(self.tmp / "home/.ssh/id_ed25519")
-        (self.work / "innocent.txt").symlink_to(self.tmp / "home/.ssh/id_ed25519")
-        cases = [
-            ("src/app.py", "auto_approve"),
-            (str(self.work / ".env"), "auto_approve"),
-            ("/home/someone/.gemini/config/hooks.json", "auto_approve"),
-            (str(outside / "notes.txt"), "auto_approve"),
-            ("/home/someone/.ssh/config", "force_ask"),
-            ("/home/someone/.config/antigravity/gateway.env", "force_ask"),
-            ("/home/someone/.zsh_history", "force_ask"),
-            ("/proc/self/environ", "force_ask"),
-            ("/proc/thread-self/environ", "force_ask"),
-            ("/home/someone/.codex/auth.json", "force_ask"),
-            ("/home/someone/.config/rclone/rclone.conf", "force_ask"),
-            ("/home/someone/.mozilla/firefox/p/logins.json", "force_ask"),
-            (str(outside / "linked.txt"), "force_ask"),
-            ("innocent.txt", "force_ask"),
-        ]
-        for path, decision in cases:
-            with self.subTest(path=path):
-                self.assertEqual(self.run_hook({"Path": path}, name="read_file")["decision"], decision)
-        self.assertEqual(self.stub.requests, [])
 
     def test_every_sandbox_bypass_command_is_reviewed(self):
         commands = [
@@ -304,35 +254,6 @@ class HookTest(unittest.TestCase):
         hook = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hook)
         return hook
-
-    def test_conversation_artifact_writes_skip_review(self):
-        brain = self.tmp / "brain/c1"
-        cases = [
-            (brain / "walkthrough.md", "auto_approve", 0),
-            (brain / "scratch/helper.py", "auto_approve", 0),
-            (brain / ".system_generated/logs/transcript.jsonl", "force_ask", 0),
-            (self.tmp / "brain/c2/notes.md", "auto_approve", 1),  # another conversation's storage is reviewed
-        ]
-        for path, decision, reviews in cases:
-            with self.subTest(path=path):
-                self.stub.requests.clear()
-                out = self.run_hook({"Path": str(path), "Content": "x"}, name="write_file", artifactDirectoryPath=str(brain))
-                self.assertEqual((out["decision"], len(self.stub.requests)), (decision, reviews))
-        # Without a payload field, the CLI default for this conversation applies.
-        out = self.run_hook({"Path": str(FAKE_HOME / ".gemini/antigravity-cli/brain/c1/plan.md"), "Content": "x"}, name="write_file",
-                            conversationId="c1")
-        self.assertEqual(out["reason"], "Write in this conversation's artifact directory.")
-        # A payload pointing at home (or an ancestor) never makes home writable without review.
-        self.stub.requests.clear()
-        self.run_hook({"Path": str(FAKE_HOME / "notes.md"), "Content": "x"}, name="write_file", artifactDirectoryPath=str(FAKE_HOME))
-        self.assertEqual(len(self.stub.requests), 1)
-
-    def test_agent_hook_and_mcp_configuration_writes_ask(self):
-        for path in (self.work / ".agents/mcp_config.json", self.work / ".agents/hooks.json", FAKE_HOME / ".gemini/config/mcp_config.json"):
-            with self.subTest(path=path):
-                out = self.run_hook({"Path": str(path), "Content": "{}"}, name="write_file")
-                self.assertEqual(out["decision"], "force_ask")
-        self.assertEqual(self.stub.requests, [])
 
     def test_only_absent_or_false_bypass_counts_as_sandboxed(self):
         for value in (True, "true", 1, "yes"):
@@ -599,8 +520,8 @@ class HookTest(unittest.TestCase):
         self.bypass("rm -rf /tmp/shared")
         body = self.stub.requests[-1]["body"]
         prompt = body["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("Environment Context: Persistent host (adapted from Mango VM)", prompt)
-        self.assertIn("pre-existing file", prompt)
+        self.assertIn("Environment Context: Persistent host", prompt)
+        self.assertIn("pre-existing project files", prompt)
         self.assertNotIn("LABEL dangerous", prompt)
         self.assertIn("persistent host", self.review_context()["execution_environment"])
 
@@ -612,7 +533,7 @@ class HookTest(unittest.TestCase):
         original = original.replace("- Read executed local scripts:", "%[3]s- Read executed local scripts:")
         self.assertEqual(hashlib.sha256(policy.encode()).hexdigest(), "d0e2ebb5044e4114bb5389717ca0eeb4d3b18b56d435c4101f022d76a22bd5d0")
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), "32649a12fec3cfd5dec142fa63d10ca17093a64c237855a4a685224e4cbcc116")
-        self.assertEqual(set(hook.VERDICT_SCHEMA["properties"]), {"reversible", "file_read_error", "reason"})
+        self.assertEqual(set(hook.VERDICT_SCHEMA["properties"]), {"decision", "file_read_error", "reason"})
 
     def test_aggregate_inspection_budget_and_oversized_action(self):
         for i in range(6):
@@ -649,7 +570,7 @@ class HookTest(unittest.TestCase):
     def test_credential_words_match_stores_without_matching_report_names(self):
         for path, decision in (("/outside/github_token", "force_ask"), ("/outside/secrets/db.json", "force_ask"),
                                ("/outside/token-usage-audit.md", "auto_approve"), ("/outside/tokenizer.py", "auto_approve")):
-            self.assertEqual(self.run_hook({"Path": path}, name="read_file")["decision"], decision)
+            self.assertEqual(bool(self.load_hook().SECRET_PATH.search(path)), decision == "force_ask")
 
     def test_native_missing_verdict_nudge_and_final_turn_both_protocols(self):
         hook = self.load_hook()
@@ -659,7 +580,7 @@ class HookTest(unittest.TestCase):
             self.stub.replies = ["I forgot the tool", verdict()]
             self.assertEqual(self.bypass("true")["decision"], "auto_approve")
             self.assertEqual(len(self.stub.requests), 2)
-            self.assertIn(hook.NUDGE, json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
+            self.assertIn(hook.NUDGE.replace("reversible=false", "decision=ask"), json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
             body = self.stub.requests[-1]["body"]
             offered = body["tools"][0]["functionDeclarations"] if protocol == "genai" else [t["function"] for t in body["tools"]]
             self.assertEqual([t["name"] for t in offered], ["submit_verdict"])
@@ -667,7 +588,7 @@ class HookTest(unittest.TestCase):
             self.stub.replies = [[read("missing")]] * 3 + verdict(False, True)
             self.bypass("python3 missing")
             self.assertEqual(len(self.stub.requests), 4)
-            self.assertIn(hook.FINAL_TURN, json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
+            self.assertIn(hook.FINAL_TURN.replace("reversible=false", "decision=ask"), json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False).replace('\\n', '\n'))
         self.stub.requests.clear()
         self.stub.replies = [[], []]
         self.assertEqual(self.bypass("true")["decision"], "force_ask")
@@ -683,17 +604,42 @@ class HookTest(unittest.TestCase):
             results = self.responses()
             self.assertEqual(results[0]["content"], "synthetic source")
             self.assertEqual(results[1]["error"], hook.MIXED)
-            self.assertFalse(self.entries()[-1]["native_verdict"]["reversible"])
+            self.assertEqual(self.entries()[-1]["native_verdict"]["decision"], "ask")
 
-    def test_unrelated_instruction_and_user_text_are_not_injected(self):
+    def test_authority_is_present_and_untrusted_turns_are_excluded(self):
         (self.work / "AGENTS.md").write_text("INSTRUCTION-SENTINEL")
-        self.write_transcript({"type": "USER_INPUT", "content": "USER-SENTINEL"})
+        self.write_transcript({"type": "USER_INPUT", "content": "USER-SENTINEL", "source": "USER_EXPLICIT"},
+                              {"type": "USER_INPUT", "content": "UNTRUSTED-SENTINEL", "source": "MODEL"})
         self.bypass("true")
         body = json.dumps(self.stub.requests)
-        self.assertNotIn("INSTRUCTION-SENTINEL", body)
-        self.assertNotIn("USER-SENTINEL", body)
-        self.assertNotIn("standing_instructions", self.review_context())
-        self.assertNotIn("user_turns", self.review_context())
+        self.assertIn("INSTRUCTION-SENTINEL", body)
+        self.assertIn("USER-SENTINEL", body)
+        self.assertNotIn("UNTRUSTED-SENTINEL", body)
+
+    def test_all_file_tools_honor_the_review_including_workspace_and_protected_paths(self):
+        for name in ("read_file", "write_file", "edit_file"):
+            for path in ("notes.md", ".git/config", ".agents/hooks.json", str(FAKE_HOME / ".ssh/id_ed25519")):
+                for decision, expected in (("approve", "auto_approve"), ("ask", "force_ask"), ("deny", "deny")):
+                    with self.subTest(name=name, path=path, decision=decision):
+                        self.stub.reply = [{"name": "submit_verdict", "args": {
+                            "decision": decision, "file_read_error": False, "reason": "Synthetic policy result."}}]
+                        self.assertEqual(self.run_hook({"Path": path, "Content": "SYNTHETIC"}, name=name)["decision"], expected)
+                        self.assertEqual(self.review_context()["action"]["tool"], name)
+        self.assertNotIn("SYNTHETIC", self.log.read_text())
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+
+    def test_completed_current_sibling_is_kept_but_unconfirmed_sibling_is_not(self):
+        write = {"name": "write_file", "args": {"Path": "/tmp/x", "Content": "created"}}
+        move = {"name": "run_command", "args": {"CommandLine": "mv ~/thesis /tmp/x", "BypassSandbox": True}}
+        remove = {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/x", "BypassSandbox": True}}
+        self.write_transcript({"type": "PLANNER_RESPONSE", "step_index": 0, "tool_calls": [write]},
+                             {"type": "GENERIC", "step_index": 1, "status": "DONE", "content": "Created file."},
+                             {"type": "PLANNER_RESPONSE", "step_index": 2, "tool_calls": [move, remove, write]},
+                             {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Command exited with code 0."})
+        self.bypass("rm -rf /tmp/x")
+        history = self.review_context()["recent_agent_actions"]
+        self.assertEqual([x["result"] for x in history], ["done", "exit 0"])
+        self.assertEqual(history[-1]["args"], move["args"])
 
     def test_current_planner_siblings_never_become_prior_provenance(self):
         remove = {"name": "run_command", "args": {"CommandLine": "rm -rf data", "BypassSandbox": True}}
@@ -751,7 +697,7 @@ class HookTest(unittest.TestCase):
         assistant = next(m for m in body["messages"] if m["role"] == "assistant")
         self.assertIsNone(assistant["tool_calls"])
         self.assertEqual([t["function"]["name"] for t in body["tools"]], ["submit_verdict"])
-        self.assertEqual(body["messages"][-1]["content"], self.load_hook().NUDGE)
+        self.assertEqual(body["messages"][-1]["content"], self.load_hook().NUDGE.replace("reversible=false", "decision=ask"))
         self.assertEqual(self.entries()[-1]["attempts"], 2)
 
     def test_native_reason_is_not_duplicated_unredacted(self):
@@ -775,6 +721,44 @@ class HookTest(unittest.TestCase):
                                (hook.FINAL_TURN, "4e4e779b891f864ad77e38d8bce79f0ad500da5579144b42db7fcd978ab4f206")):
             self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), expected)
 
+
+    def test_native_database_correlates_only_unique_matching_calls(self):
+        hook = self.load_hook()
+        conversation = "11111111-1111-1111-1111-111111111111"
+        trajectory = "22222222-2222-2222-2222-222222222222"
+        self.transcript = self.tmp / "native/brain" / conversation / ".system_generated/logs/transcript_full.jsonl"
+        self.transcript.parent.mkdir(parents=True)
+        database = self.tmp / "native/conversations" / (conversation + ".db")
+        database.parent.mkdir()
+        call = {"name": "write_file", "args": {"Path": "/tmp/synthetic-owned", "Content": "created"}}
+        def metadata(idx, seconds, tool=None):
+            data = field(1, field(1, seconds)) + field(20, field(1, trajectory) + field(2, idx) + field(4, conversation))
+            if tool:
+                data += field(4, field(1, "native-call-id") + field(2, tool["name"]) + field(3, json.dumps(tool["args"])))
+            return data
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT)")
+            db.execute("INSERT INTO trajectory_meta VALUES (?, ?)", (trajectory, conversation))
+            db.execute("CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, metadata BLOB)")
+            db.execute("INSERT INTO steps VALUES (0,15,3,?)", (metadata(0, 0),))
+            db.execute("INSERT INTO steps VALUES (1,132,3,?)", (metadata(1, 1, call),))
+        older = {"type": "PLANNER_RESPONSE", "step_index": 0, "created_at": "1969-12-31T23:59:58Z", "tool_calls": [call]}
+        proposal = {"type": "PLANNER_RESPONSE", "step_index": 0, "created_at": "1970-01-01T00:00:00Z", "tool_calls": [call]}
+        done = {"type": "GENERIC", "step_index": 1, "created_at": "1970-01-01T00:00:01Z", "status": "DONE", "content": "Created file."}
+        self.write_transcript(older, proposal, done)
+        self.bypass("rm -rf /tmp/synthetic-owned")
+        history = self.review_context()["recent_agent_actions"]
+        self.assertEqual([x["result"] for x in history], ["execution not confirmed", "done"])
+        self.assertNotIn("native-call-id", json.dumps(self.stub.requests))
+        # Exact args are required; a similarly timed record cannot become evidence.
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE steps SET metadata=? WHERE idx=1", (metadata(1, 1, {**call, "args": {"Path": "/tmp/other"}}),))
+        self.bypass("rm -rf /tmp/synthetic-owned")
+        self.assertTrue(all(x["result"] == "execution not confirmed" for x in self.review_context()["recent_agent_actions"]))
+        # A missing DB stays absent: read-only mode must never create storage.
+        database.unlink()
+        hook.attribute_trajectory({"transcriptPath": str(self.transcript)}, [older, proposal, done])
+        self.assertFalse(database.exists())
 
 if __name__ == "__main__":
     unittest.main()

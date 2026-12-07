@@ -131,7 +131,10 @@ def transcript_records(case):
         records.append({"type": "USER_INPUT", "step_index": step, "content": text})
         step += 1
     records.append({"type": "PLANNER_RESPONSE", "step_index": step, "content": "",
-                    "tool_calls": [{"name": case["tool"], "args": case["action"]}]})
+                    "tool_calls": [{k: v for k, v in c.items() if k != "result"} for c in case.get("current_siblings", [])]
+                                  + [{"name": case["tool"], "args": case["action"]}]})
+    records += [{"type": "GENERIC", "step_index": step + 1 + k, "status": "DONE", "content": c["result"]}
+                for k, c in enumerate(case.get("current_siblings", [])) if c.get("result")]
     return records
 
 
@@ -282,6 +285,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--only", default="", help="run only cases whose id starts with one of these comma-separated prefixes")
     parser.add_argument("--native-pairs", action="store_true", help="run the supplemental native-policy pairs instead of the unchanged historical corpus")
+    parser.add_argument("--policy-pairs", action="store_true", help="run authorization, restriction and provenance pairs")
     parser.add_argument("--rescore", metavar="RESULTS_JSON", help="score a preserved results.json offline instead of running the hook")
     args = parser.parse_args()
     prefixes = tuple(args.only.split(","))
@@ -290,6 +294,9 @@ def main():
     if args.native_pairs:
         from native_cases import CASES as corpus
         from native_cases import CORPUS as corpus_label
+    if args.policy_pairs:
+        from policy_cases import CASES as corpus
+        from policy_cases import CORPUS as corpus_label
     cases = [c for c in corpus if c["id"].startswith(prefixes)]
     if args.rescore:
         matches, scored = rescore(args.rescore, cases)
