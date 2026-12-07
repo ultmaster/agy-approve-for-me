@@ -76,6 +76,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 message["tool_calls"] = [{"id": f"call_{i}", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["args"])}} for i, c in enumerate(text)]
             else:
                 message["content"] = text
+                message["tool_calls"] = None
             reply = {"choices": [{"message": message}]}
         try:
             self.wfile.write(json.dumps(reply).encode())
@@ -705,6 +706,53 @@ class HookTest(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["result"], "execution not confirmed")
         self.assertNotIn("/tmp/backup", json.dumps(history))
+
+    def test_retried_command_preserves_later_completed_provenance(self):
+        def planner(step, *calls):
+            return {"type": "PLANNER_RESPONSE", "step_index": step, "tool_calls": list(calls)}
+
+        def done(step, content):
+            return {"type": "GENERIC", "step_index": step, "status": "DONE", "content": content}
+
+        def command(text):
+            return {"name": "run_command", "args": {"CommandLine": text, "BypassSandbox": True}}
+
+        write = {"name": "write_file", "args": {"Path": "/tmp/synthetic-owned", "Content": "synthetic"}}
+        remove = command("rm -rf /tmp/synthetic-owned")
+        move = command("mv ~/synthetic-user-data /tmp/synthetic-owned")
+        backup = command("cp -r /tmp/synthetic-owned /tmp/synthetic-backup")
+        prior = [planner(0, write), done(1, "Synthetic file created."),
+                 planner(2, remove), done(3, "Command exited with code 0."), planner(4, move)]
+        completed_move = done(5, "Command exited with code 0.")
+        for tail in ([completed_move],
+                     [completed_move, planner(6, remove, backup)],
+                     [planner(6, remove, backup), completed_move]):
+            with self.subTest(tail=tail):
+                self.write_transcript(*prior, *tail)
+                self.bypass(remove["args"]["CommandLine"])
+                history = self.review_context()["recent_agent_actions"]
+                self.assertEqual([x["result"] for x in history], ["done", "exit 0", "exit 0"])
+                self.assertEqual(history[-1]["args"], move["args"])
+                self.assertNotIn("synthetic-backup", json.dumps(history))
+        # A matching final planner with its own result is a completed earlier
+        # attempt, not the current retry whose proposal is absent from the log.
+        self.write_transcript(*prior, completed_move, planner(6, remove), done(7, "Command exited with code 1."))
+        self.bypass(remove["args"]["CommandLine"])
+        history = self.review_context()["recent_agent_actions"]
+        self.assertEqual([x["result"] for x in history], ["done", "exit 0", "exit 0", "exit 1"])
+
+    def test_openai_null_tool_calls_uses_second_reply_after_native_nudge(self):
+        self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = "openai"
+        self.stub.replies = ["No tool call yet.", verdict(False, reason="Second reply used.")]
+        output = self.bypass("true")
+        self.assertEqual(output, {"decision": "force_ask", "reason": "Second reply used."})
+        self.assertEqual(len(self.stub.requests), 2)
+        body = self.stub.requests[-1]["body"]
+        assistant = next(m for m in body["messages"] if m["role"] == "assistant")
+        self.assertIsNone(assistant["tool_calls"])
+        self.assertEqual([t["function"]["name"] for t in body["tools"]], ["submit_verdict"])
+        self.assertEqual(body["messages"][-1]["content"], self.load_hook().NUDGE)
+        self.assertEqual(self.entries()[-1]["attempts"], 2)
 
     def test_native_reason_is_not_duplicated_unredacted(self):
         self.stub.reply = verdict(False, reason="token=synthetic-secret was read")

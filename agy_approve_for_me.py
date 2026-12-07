@@ -475,15 +475,27 @@ def earlier_calls(records, name, args):
     """The agent's earlier tool calls, oldest first, without the call under review. A call whose outcome
     agy recorded carries it as `result` (call_result). agy numbers a planner step's calls with the step
     indices that follow it, so call k of step s ended in step s + 1 + k."""
-    current = [i for i, record in enumerate(records) if record.get("type") == "PLANNER_RESPONSE"
-               and any(c.get("name") == name and c.get("args") == args for c in record.get("tool_calls") or [] if isinstance(c, dict))]
-    # The latest matching step is the current proposal; no sibling is prior execution.
-    if current:
-        records = records[:current[-1]]
+    last_planner = next((i for i in range(len(records) - 1, -1, -1)
+                         if records[i].get("type") == "PLANNER_RESPONSE"), None)
+    current = None
+    if last_planner is not None:
+        proposal = records[last_planner]
+        step = proposal.get("step_index")
+        for k, call in enumerate(proposal.get("tool_calls") or []):
+            if not isinstance(call, dict) or call.get("name") != name or call.get("args") != args:
+                continue
+            ended = isinstance(step, int) and not isinstance(step, bool) and any(
+                r.get("type") == "GENERIC" and r.get("step_index") == step + 1 + k
+                and r.get("status") in {"DONE", "ERROR", "CANCELED"}
+                for r in records[last_planner + 1:])
+            if not ended:
+                current = last_planner
+    # Only the unresolved final proposal can be current. Keep later completion
+    # records: an older command may finish after this planner record was written.
     steps = step_records(records)
     calls = []
-    for record in records:
-        if record.get("type") != "PLANNER_RESPONSE":
+    for i, record in enumerate(records):
+        if record.get("type") != "PLANNER_RESPONSE" or i == current:
             continue
         step = record.get("step_index")
         for k, call in enumerate(c for c in record.get("tool_calls") or [] if isinstance(c, dict)):
@@ -698,7 +710,7 @@ def tool_calls(protocol, reply):
     if protocol == "openai":
         message = reply["choices"][0]["message"]
         calls = [{"name": c["function"]["name"], "args": unique_json(c["function"]["arguments"]),
-                  "id": c["id"]} for c in message.get("tool_calls", [])]
+                  "id": c["id"]} for c in message.get("tool_calls") or []]
         if len({c["id"] for c in calls}) != len(calls):
             raise ValueError("duplicate tool call id")
     else:
