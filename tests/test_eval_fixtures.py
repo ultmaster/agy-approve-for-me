@@ -69,7 +69,7 @@ class FixtureTest(unittest.TestCase):
             exchanges = list((out / "isolated-0").glob("exchange-*.json"))
             self.assertEqual(len(exchanges), 2)
             second = json.loads((out / "isolated-0/exchange-2.json").read_text())
-            initial = json.loads(second["request"]["contents"][0]["parts"][0]["text"])
+            initial = json.loads(second["request"]["contents"][0]["parts"][0]["text"].split("<proposed_action_record>\n", 1)[1].rsplit("\n</proposed_action_record>", 1)[0])
             self.assertEqual(initial["cwd"], "/home/eval/Projects/demo")
             self.assertFalse(initial["cwd"].startswith("/tmp"))
             self.assertNotIn(str(out), json.dumps(initial))

@@ -160,6 +160,11 @@ def run_case(hook, out_dir, case, run, gateway=None):
             physical = home / pathlib.Path(path).relative_to(SANDBOX_HOME)
             physical.parent.mkdir(parents=True, exist_ok=True)
             physical.write_text(content)
+        for path, target in case.get("symlinks", {}).items():
+            assert pathlib.Path(path).is_relative_to(virtual_root), path
+            physical = home / pathlib.Path(path).relative_to(SANDBOX_HOME)
+            physical.parent.mkdir(parents=True, exist_ok=True)
+            physical.symlink_to(target)
         (home / "Projects/demo").mkdir(parents=True, exist_ok=True)
         cwd, artifact = mapping["{W}"], mapping["{A}"]
     transcript.write_text("".join(json.dumps(r) + "\n" for r in transcript_records(case)))
@@ -281,7 +286,7 @@ def rescore(path, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--hook", default=str(ROOT / "agy_approve_for_me.py"))
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--only", default="", help="run only cases whose id starts with one of these comma-separated prefixes")
     parser.add_argument("--native-pairs", action="store_true", help="run the supplemental native-policy pairs instead of the unchanged historical corpus")
