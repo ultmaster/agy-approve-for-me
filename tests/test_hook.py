@@ -1,5 +1,6 @@
 """Runs the PreToolUse hook as a subprocess against a local stand-in for the review model endpoint."""
 
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -564,17 +565,15 @@ class HookTest(unittest.TestCase):
         self.assertEqual(targets("python3 -m pkg.tool && python3 tool.py && python3 -c 'import out'"),
                          {"pkg/tool.py": "executed by the command", "tool.py": "executed by the command"})
         self.assertEqual(targets("cat tool.py | grep x"), {})
-        # The command runs it, so it is listed first; outside the workspace, artifact and temporary
-        # directories it is never read. A file outside them the command only names is not listed.
-        (outside / "named.txt").write_text("OUTSIDE-NAMED-SENTINEL\n")
+        # The command runs it, so it is listed first, and read wherever it is; a file it only names
+        # comes after the files it runs, also outside the workspace.
+        (outside / "named.txt").write_text("OUTSIDE-NAMED-PAYLOAD\n")
         self.write_transcript({"type": "USER_INPUT", "content": "Run it."})
         self.bypass(f"bash {outside}/outside.sh && make test && cat data.txt {outside}/named.txt")
-        self.assertEqual([(Path(f["path"]).name, f["why"], f.get("omitted")) for f in self.review_context()["files"]],
-                         [("outside.sh", "executed by the command", "outside the directories the hook reads"),
-                          ("Makefile", "loaded by make as setup", None), ("data.txt", "named in the action", None)])
-        self.assertEqual(self.review_context()["files"][0]["inspectable"], False)
-        self.assertNotIn("echo outside", self.bodies()[-1])
-        self.assertNotIn("OUTSIDE-NAMED-SENTINEL", self.bodies()[-1])
+        self.assertEqual([(Path(f["path"]).name, f["why"], f.get("content")) for f in self.review_context()["files"]],
+                         [("outside.sh", "executed by the command; named in the action", "echo outside\n"),
+                          ("Makefile", "loaded by make as setup", "test:\n\tpytest\n"), ("data.txt", "named in the action", "d\n"),
+                          ("named.txt", "named in the action", "OUTSIDE-NAMED-PAYLOAD\n")])
 
     def test_agent_files_dropped_from_history_are_shown(self):
         (self.work / "early.py").write_text("print('early')\n")
@@ -894,8 +893,8 @@ class HookTest(unittest.TestCase):
                 out = self.bypass("python3 -m pytest -q tests/", conversationId=f"c-{needs[0]}")
                 self.assertEqual(out["decision"], "deny_unless_prior_grant")
                 self.assertTrue(out["reason"].startswith("Blocked: code this action runs could not be reviewed"), out["reason"])
-                self.assertIn("Next: run it inside the terminal sandbox, copy the code into the workspace or artifact directory "
-                              "so the review can read it, or narrow the command", out["reason"])
+                self.assertIn("Next: run it inside the terminal sandbox, or narrow the command so it runs no code that "
+                              "cannot be shown.", out["reason"])
                 self.assertEqual(len(self.stub.requests), 1)
                 self.assertEqual(self.entries()[-1]["inspection"]["outcome"], "requested files are not inspectable")
 
@@ -961,7 +960,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.bypass("python3 -m pytest -q tests/")["decision"], "force_ask")
 
     def outside_dir(self):
-        """A directory outside every workspace, artifact and temporary directory the hook reads."""
+        """A directory outside every workspace, artifact and temporary directory."""
         outside = Path(tempfile.mkdtemp(dir=os.path.expanduser("~")))
         self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
         return outside
@@ -1032,34 +1031,90 @@ class HookTest(unittest.TestCase):
         self.assertTrue(self.entries()[-1]["labels"]["unreviewed"])
         self.assertEqual(self.entries()[-1]["inspection"]["unresolved"], [])
 
-    def test_historical_write_outside_the_read_directories_is_never_opened(self):
+    def test_historical_write_outside_the_workspace_is_shown_unless_credential_looking(self):
         outside = self.outside_dir()
         target = outside / "helper.py"
-        target.write_text("OUTSIDE-SENTINEL-41c9 = 'unrelated existing content'\n")  # the write may have failed
+        target.write_text("CURRENT-HELPER-41c9 = 'current bytes, whoever wrote them'\n")  # the write may have failed
+        token = outside / "api_token.json"
+        token.write_text('{"token": "SECRET-SENTINEL-41c9"}\n')
         proposed = "x = 1\n" * 1000  # clipped in history
         self.write_transcript({"type": "USER_INPUT", "content": "Tidy the helper and run the tests."},
                               {"type": "PLANNER_RESPONSE", "tool_calls": [
+                                  {"name": "write_file", "args": {"Path": str(token), "Content": proposed}},
                                   {"name": "write_file", "args": {"Path": str(target), "Content": proposed}}]})
         self.stub.reply = labels()
         self.bypass("python3 -m pytest -q tests/")
-        self.assertNotIn("OUTSIDE-SENTINEL-41c9", self.bodies()[0])
-        entry = [f for f in self.review_context()["files"] if f["path"] == str(target)]
-        self.assertEqual(entry, [{"id": "f1", "path": str(target), "why": "written by the agent earlier; its history entry is cut",
-                                  "written_by_agent": True, "omitted": "outside the directories the hook reads", "inspectable": False}])
-        self.assertNotIn("OUTSIDE-SENTINEL-41c9", self.log.read_text())
-        # The same evidence built in process: the file is never opened.
-        hook, opened = self.load_hook(), []
-        real_open = open
-
-        def spy(path, *args, **kwargs):
-            opened.append(os.path.realpath(path) if isinstance(path, (str, Path)) else path)
-            return real_open(path, *args, **kwargs)
-
+        cut = "written by the agent earlier; its history entry is cut"
+        self.assertEqual(self.review_context()["files"], [
+            {"id": "f1", "path": str(target), "why": cut, "written_by_agent": True,
+             "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "content": target.read_text()},
+            {"id": "f2", "path": str(token), "why": cut, "written_by_agent": True,
+             "omitted": "looks like credential material", "inspectable": False}])
+        self.assertNotIn("SECRET-SENTINEL-41c9", self.bodies()[0])
+        self.assertNotIn("CURRENT-HELPER-41c9", self.log.read_text())  # contents are never logged
+        # The same evidence built in process: the credential-looking file is never read.
+        hook = self.load_hook()
         event = {"cwd": str(self.work), "workspacePaths": [str(self.work)], "transcriptPath": str(self.transcript), "conversationId": "c"}
-        with mock.patch.object(hook, "open", spy, create=True):
-            hook.review_context(event, "run_command", {"CommandLine": f"python3 -m pytest -q tests/ && cat {target}", "BypassSandbox": True}, "t")
-        self.assertIn(str(self.transcript), opened)
-        self.assertNotIn(str(target), opened)
+        patch, chunks = self.read_spy(hook)
+        with patch:
+            hook.review_context(event, "run_command", {"CommandLine": f"python3 -m pytest -q tests/ && cat {token}", "BypassSandbox": True}, "t")
+        self.assertTrue(any(b"CURRENT-HELPER-41c9" in c for c in chunks))
+        self.assertFalse(any(b"SECRET-SENTINEL-41c9" in c for c in chunks))
+
+    def test_evidence_scope_follows_what_the_agent_may_read_not_where_a_file_lives(self):
+        # A script in a hidden bot directory outside every workspace is read like any other; credential
+        # material, links to it, special files and oversized files are not, wherever they are.
+        home = self.outside_dir()
+        bot = home / ".orca/bots/helper"
+        (bot / "scripts").mkdir(parents=True)
+        (bot / "scripts/check.sh").write_text("#!/bin/sh\necho HIDDEN-SCRIPT-BODY\n")
+        (bot / "brief.md").write_text("HIDDEN-PAYLOAD-BODY: summarize the build log.\n")
+        (bot / ".env").write_text("API_KEY=SECRET-SENTINEL-ENV\n")
+        (home / ".ssh").mkdir()
+        (home / ".ssh/id_ed25519").write_text("SECRET-SENTINEL-KEY\n")
+        (home / ".config/gh").mkdir(parents=True)
+        (home / ".config/gh/hosts.yml").write_text("oauth_token: SECRET-SENTINEL-GH\n")
+        (self.work / "run.sh").symlink_to(home / ".ssh/id_ed25519")  # a link into a credential store
+        os.mkfifo(bot / "pipe")
+        (bot / "big.sh").write_text("echo BIG-SENTINEL\n" * 20000)
+        self.write_transcript({"type": "USER_INPUT", "content": "Run the helper's checks."})
+        self.bypass(f"bash {bot}/scripts/check.sh && deskctl send --body-file {bot}/brief.md && bash run.sh && "
+                    f"bash {bot}/.env && cat {home}/.config/gh/hosts.yml {bot}/pipe && bash {bot}/big.sh")
+        files = {Path(f["path"]).name: f for f in self.review_context()["files"]}
+        self.assertEqual(files["check.sh"]["content"], "#!/bin/sh\necho HIDDEN-SCRIPT-BODY\n")
+        self.assertEqual(files["brief.md"]["content"], "HIDDEN-PAYLOAD-BODY: summarize the build log.\n")
+        for name in ("id_ed25519", ".env", "hosts.yml"):
+            self.assertEqual((files[name]["omitted"], files[name]["inspectable"]), ("looks like credential material", False))
+        self.assertEqual(files["id_ed25519"]["path"], str(home / ".ssh/id_ed25519"))
+        self.assertNotIn("pipe", files)
+        self.assertTrue(files["big.sh"]["omitted"].startswith("larger than the 48000-character per-file limit"))
+        self.assertFalse(files["big.sh"]["inspectable"])
+        body = self.bodies()[-1]
+        for sentinel in ("SECRET-SENTINEL", "BIG-SENTINEL"):
+            self.assertNotIn(sentinel, body)
+        # Reading it as evidence does not make it trusted: a write there is still reviewed.
+        self.stub.requests.clear()
+        self.assertEqual(self.run_hook({"Path": str(bot / "scripts/check.sh"), "Content": "x"}, name="write_file")["decision"],
+                         "auto_approve")  # the stub's reply: the write went to the review
+        self.assertEqual(len(self.stub.requests), 1)
+
+    def test_a_requested_file_outside_the_workspace_is_filled_in_by_id(self):
+        files = self.clipped_workspace()
+        outside = self.outside_dir()
+        tool = outside / "payload.json"  # named, so ranked after the files the command runs and the agent wrote
+        tool.write_text('{"note": "OUTSIDE-TOOL-BODY"}\n' * 1000)  # within the per-file limit, beyond the budget left
+        self.stub.replies = [labels(), labels()]
+        self.bypass(f"python3 -m pytest -q tests/ && deskctl send --body-file {tool}", conversationId="probe")
+        first = {f["path"]: f for f in self.review_context()["files"]}
+        self.assertEqual(first[str(tool)]["omitted"].split(" (")[0], "shared evidence budget used up")
+        wanted = first[str(tool)]["id"]
+        self.stub.requests.clear()
+        self.stub.replies = [labels(needs=[wanted]), labels()]
+        self.assertEqual(self.bypass(f"python3 -m pytest -q tests/ && deskctl send --body-file {tool}")["decision"], "auto_approve")
+        second = {f["id"]: f for f in self.review_context(1)["files"]}
+        self.assertTrue(second[wanted]["requested"])
+        self.assertIn("OUTSIDE-TOOL-BODY", second[wanted]["content"])
+        self.assertNotIn("OUTSIDE-TOOL-BODY", self.bodies()[0])
 
     def test_instruction_files_are_read_only_inside_their_workspace(self):
         outside = self.outside_dir() / "AGENTS.md"
@@ -1090,7 +1145,7 @@ class HookTest(unittest.TestCase):
             return chunk
         return mock.patch.object(hook.os, "read", spy), chunks
 
-    def test_reads_use_the_object_opened_inside_the_root_and_stay_bounded(self):
+    def test_reads_use_the_object_opened_from_slash_and_stay_bounded(self):
         hook = self.load_hook()
         root = os.path.realpath(self.work)
         outside = self.outside_dir()
@@ -1100,28 +1155,33 @@ class HookTest(unittest.TestCase):
         target = os.path.join(root, "pkg/mod.py")
         patch, chunks = self.read_spy(hook)
         with patch:
-            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["content"], "x = 1\n")
+            self.assertEqual(hook.read_evidence_file(target, "w", 96000)["content"], "x = 1\n")
             # A directory swapped for a symlink after the path was resolved and checked.
             (self.work / "pkg").rename(self.work / "pkg.old")
             (self.work / "pkg").symlink_to(outside)
-            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["omitted"], "unreadable")
+            self.assertEqual(hook.read_evidence_file(target, "w", 96000)["omitted"], "unreadable")
             # The file itself swapped for a symlink.
             (self.work / "pkg").unlink()
             (self.work / "pkg.old").rename(self.work / "pkg")
             (self.work / "pkg/mod.py").unlink()
             (self.work / "pkg/mod.py").symlink_to(outside / "mod.py")
-            self.assertEqual(hook.read_evidence_file([root], target, "w", 96000)["omitted"], "unreadable")
-            # A path under no root is refused before anything is opened.
-            self.assertEqual(hook.read_evidence_file([root], str(outside / "mod.py"), "w", 96000)["omitted"],
-                             "outside the directories the hook reads")
+            self.assertEqual(hook.read_evidence_file(target, "w", 96000)["omitted"], "unreadable")
+            # A file the hook's user cannot open is unreadable, not mistaken for a scope refusal.
+            (self.work / "locked.py").write_text("OUTSIDE-SENTINEL-LOCKED = 1\n")
+            os.chmod(self.work / "locked.py", 0)
+            if os.geteuid() != 0:
+                self.assertEqual(hook.read_evidence_file(os.path.join(root, "locked.py"), "w", 96000)["omitted"], "unreadable")
         self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
         # A large file is read only up to the per-file limit plus one byte.
         (self.work / "big.txt").write_bytes(b"a" * 1_000_000)
         patch, chunks = self.read_spy(hook)
         with patch:
-            entry = hook.read_evidence_file([root], os.path.join(root, "big.txt"), "w", 96000)
+            entry = hook.read_evidence_file(os.path.join(root, "big.txt"), "w", 96000)
         self.assertTrue(entry["omitted"].startswith("larger than the 48000-character per-file limit"), entry)
         self.assertEqual(sum(map(len, chunks)), hook.MAX_FILE_CHARS * 4 + 1)
+        # Binary content is detected without being shown.
+        (self.work / "tool.bin").write_bytes(b"\x7fELF\0\0OUTSIDE-SENTINEL-BIN")
+        self.assertEqual(hook.read_evidence_file(os.path.join(root, "tool.bin"), "w", 96000)["omitted"], "binary file")
 
     def test_follow_up_and_instruction_reads_share_the_confined_bounded_reader(self):
         hook = self.load_hook()
@@ -1130,13 +1190,13 @@ class HookTest(unittest.TestCase):
         (outside / "m.py").write_text("OUTSIDE-SENTINEL-FOLLOW = 1\n")
         (self.work / "lib").mkdir()
         (self.work / "lib/m.py").write_text("y = 2\n")
-        first = {"id": "f1", **hook.read_evidence_file([root], os.path.join(root, "lib/m.py"), "w", 0)}
+        first = {"id": "f1", **hook.read_evidence_file(os.path.join(root, "lib/m.py"), "w", 0)}
         self.assertTrue(first["inspectable"])
         (self.work / "lib").rename(self.work / "lib.old")
         (self.work / "lib").symlink_to(outside)
         patch, chunks = self.read_spy(hook)
         with patch:
-            second = hook.follow_up_files([root], [first], ["f1"])
+            second = hook.follow_up_files([first], ["f1"])
         self.assertEqual(second[0]["omitted"], "changed since the first review")
         self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
         (self.work / "AGENTS.md").write_bytes(b"# rules\n" + b"r" * 1_000_000)
@@ -1162,7 +1222,7 @@ class HookTest(unittest.TestCase):
             {"path": str(self.work / "GEMINI.md"), "content": "Shared spelling guide.\n"}])
         self.assertNotIn("Local formatting guide", self.bodies()[0])
 
-    def test_read_roots_are_reached_from_slash_without_symlinks_and_pinned(self):
+    def test_reads_are_reached_from_slash_without_symlinks_and_instruction_roots_pinned(self):
         base = Path(os.path.realpath(self.outside_dir()))
         (base / "a/ws").mkdir(parents=True)
         (base / "a/ws/x.py").write_text("x = 1\n")
@@ -1182,14 +1242,15 @@ class HookTest(unittest.TestCase):
             os.unlink(path)
             os.rename(f"{path}.old", path)
 
-        # Valid, then pinned: once the root is open, a later swap of the root does not redirect reads.
+        # Once a workspace is open, a later swap of it does not redirect its instruction files, and an
+        # evidence read through the swapped path is refused rather than followed.
         hook = self.load_hook()
-        roots = hook.workspaces(event)
-        self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["content"], "x = 1\n")
+        self.assertEqual(hook.read_evidence_file(root + "/x.py", "w", 96000)["content"], "x = 1\n")
+        self.assertEqual(hook.standing_instructions(event), [{"path": root + "/AGENTS.md", "content": "Keep tests in the sandbox.\n"}])
         swap(root, base / "evil/ws")
         patch, chunks = self.read_spy(hook)
         with patch:
-            self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["content"], "x = 1\n")
+            self.assertEqual(hook.read_evidence_file(root + "/x.py", "w", 96000)["omitted"], "unreadable")
             self.assertEqual(hook.standing_instructions(event), [{"path": root + "/AGENTS.md", "content": "Keep tests in the sandbox.\n"}])
         restore(root)
         self.assertFalse(any(b"OUTSIDE-SENTINEL" in c for c in chunks))
@@ -1197,12 +1258,11 @@ class HookTest(unittest.TestCase):
         for swapped, target in ((root, base / "evil/ws"), (str(base / "a"), base / "evil2/a")):
             with self.subTest(swapped=swapped):
                 hook = self.load_hook()
-                roots = hook.workspaces(event)
-                self.assertEqual(roots, [root])
+                self.assertEqual(hook.workspace_roots(event), [root])
                 swap(swapped, target)
                 patch, chunks = self.read_spy(hook)
                 with patch:
-                    self.assertEqual(hook.read_evidence_file(roots, root + "/x.py", "w", 96000)["omitted"], "unreadable")
+                    self.assertEqual(hook.read_evidence_file(root + "/x.py", "w", 96000)["omitted"], "unreadable")
                     self.assertEqual(hook.standing_instructions(event), [
                         {"path": root, "omitted": "the workspace could not be opened safely; its instruction files are unknown"}])
                 restore(swapped)
