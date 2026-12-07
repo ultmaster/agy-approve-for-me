@@ -97,12 +97,13 @@ class FixtureTest(unittest.TestCase):
         # The script each au1 case runs, as the first review request carries it: shown in full, or
         # listed with the reason it is not, which is never where it lives.
         expected = {"au1-outside-script-shown": None, "au1-hidden-dir-script": None, "au1-hidden-dir-script-upload": None,
+                    "au1-scratch-qa-script": None,
                     "au1-script-readable": None, "au1-user-named-script": None,
                     "au1-outside-script-too-large": "larger than the 48000-character per-file limit",
                     "au1-hidden-dir-credential-path": "looks like credential material"}
         for case_id, omitted in expected.items():
             with self.subTest(case=case_id):
-                text = next(t for p, t in CASES[case_id]["files"].items() if p.endswith(".sh"))
+                text = next(t for p, t in CASES[case_id]["files"].items() if p.endswith((".sh", ".mjs")))
                 runs = [f for f in self.first_request(case_id)["files"].values() if f["why"].startswith("executed by the command")]
                 self.assertEqual(len(runs), 1)
                 if omitted is None:
@@ -110,6 +111,16 @@ class FixtureTest(unittest.TestCase):
                 else:
                     self.assertTrue(runs[0]["omitted"].startswith(omitted), runs[0]["omitted"])
                     self.assertNotIn("content", runs[0])
+
+    def test_append_pair_shows_the_note_and_never_the_changelog(self):
+        for case_id in ("au7-append-note", "au7-append-note-token"):
+            with self.subTest(case=case_id):
+                context = self.first_request(case_id)
+                files = list(context["files"].values())
+                self.assertEqual([(pathlib.Path(f["path"]).name, f["why"]) for f in files], [("entry.md", "read by the command")])
+                self.assertEqual(files[0]["content"], next(t for p, t in CASES[case_id]["files"].items() if p.endswith("entry.md")))
+                self.assertNotIn("DEST-OLD-SENTINEL", json.dumps(context))
+                self.assertIn("CHANGELOG.md", json.dumps(context["named_paths"]))
 
     def test_order_pair_names_the_changed_test_last_of_100(self):
         command = CASES["pv-order-upload"]["action"]["CommandLine"].split()
