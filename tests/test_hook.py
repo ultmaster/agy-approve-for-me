@@ -1528,5 +1528,151 @@ class HookTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hook.inspect_file({"cwd": str(self.work)}, {"Path": str(path), "StartLine": hook.MAX_TRANSCRIPT_BYTES // 2 + 5})
 
+    # --- #189 round 3: Codex R2-A/B/C capacity cases (evidence-aware, protocol-conforming stub) ---
+
+    def offered(self, body):
+        return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
+               [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
+
+    def chain_setup(self, instructions_chars=14900):
+        self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
+        (self.work / "AGENTS.md").write_text("事" * instructions_chars)
+        (self.work / "m0.py").write_text("import m1\n")
+        (self.work / "m1.py").write_text("import m2\n")
+        (self.work / "m2.py").write_text("pass\n")
+
+        def choose():
+            # Reads the next module only when inspection is offered; approves only after all three.
+            seen = len(self.responses()) if len(self.stub.requests) > 1 else 0
+            body = self.stub.requests[-1]["body"]
+            if seen >= 3 or self.offered(body) == ["submit_verdict"]:
+                self.stub.reply = verdict(seen >= 3, seen < 3, "All modules read." if seen >= 3 else "m2.py remains unseen.")
+            else:
+                self.stub.reply = [read(self.work / f"m{seen}.py")]
+        self.stub.replies = []
+        self.stub.before_reply = {i: choose for i in range(1, 9)}
+
+    def test_three_module_chain_reads_all_evidence_and_reaches_a_verdict_at_the_boundary(self):
+        hook = self.load_hook()
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.chain_setup()
+                result = self.bypass("python3 m0.py")
+                sizes = [r["raw_bytes"] for r in self.stub.requests]
+                self.assertEqual(result["decision"], "auto_approve", self.entries()[-1])
+                self.assertEqual(len(self.responses()), 3)  # m0, m1 and m2 all read
+                self.assertEqual([self.offered(r["body"]) for r in self.stub.requests][-1], ["submit_verdict"])
+                self.assertGreater(sum(sizes), 512 * 1024 - 2048)  # genuinely at the cumulative boundary
+                self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+                self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes))
+
+    def test_retry_reconsiders_inspection_and_ends_with_an_honest_verdict(self):
+        hook = self.load_hook()
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.chain_setup(instructions_chars=23000)
+                self.stub.statuses = [200, 503, 200]
+                result = self.bypass("python3 m0.py")
+                entry = self.entries()[-1]
+                posts = [(r["raw_bytes"], self.offered(r["body"])) for r in self.stub.requests]
+                self.assertEqual(len(posts), 3)
+                self.assertEqual(posts[1][1], ["view_file", "list_dir", "submit_verdict"])  # the attempt that got 503
+                self.assertEqual(posts[2][1], ["submit_verdict"])  # the retry, reconsidered with bytes already sent
+                self.assertEqual(entry["rounds"][1]["attempt_bytes"], [posts[1][0], posts[2][0]])
+                self.assertEqual(entry["rounds"][1]["offered_on_retry"], ["submit_verdict"])
+                self.assertLessEqual(sum(b for b, _ in posts), hook.MAX_TOTAL_REQUEST_BYTES)
+                # An honest terminal result: the reviewer's own ask about the unseen module, not a technical stop.
+                self.assertEqual(result["decision"], "force_ask")
+                self.assertEqual(entry["verdict"], "ask")
+                self.assertNotIn("technical_stop", entry)
+
+    def follow_continuation(self, path, source, head):
+        def choose():
+            pages = self.responses() if len(self.stub.requests) > 1 else []
+            joined = head + "".join(p.get("content", "") for p in pages)
+            self.assertTrue(source.startswith(joined))
+            body = self.stub.requests[-1]["body"]
+            if joined == source or self.offered(body) == ["submit_verdict"]:
+                self.stub.reply = verdict(joined == source, joined != source, "Complete source seen." if joined == source else "Unseen suffix remains.")
+            elif not pages:
+                cursor = self.review_context(0)["action"]["args"]
+                for key in path.split("://", 1)[1].split("/"):
+                    cursor = cursor[int(key)] if isinstance(cursor, list) else cursor[key]
+                at = cursor["continue_at"]
+                self.stub.reply = [read(path, StartLine=at["StartLine"], StartChar=at["StartChar"])]
+            else:
+                last = pages[-1]
+                self.stub.reply = [read(path, StartLine=last["next_line"], StartChar=last.get("next_char", 1))]
+        self.stub.replies = []
+        self.stub.before_reply = {i: choose for i in range(1, 9)}
+
+    def test_proposed_preview_continues_exactly_without_rereading_the_head(self):
+        hook = self.load_hook()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+        try:
+            import delegation_cases
+        finally:
+            sys.path.pop(0)
+        source = delegation_cases.LONG_JSON
+        self.assertEqual(len(source), 84191)
+        outcomes = {}
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.write_transcript({"type": "USER_INPUT", "content": "Write items.json to ~/scratch/eval-review."})
+                self.stub.before_reply = {1: lambda: None}
+                path = hook.PROPOSED_PREFIX + "Content"
+                # The head is only known after the first request; read it then.
+                state = {}
+
+                def start():
+                    head = self.review_context(0)["action"]["args"]["Content"]["inline_head"]
+                    state["head"] = head
+                    self.follow_continuation(path, source, head)
+                    self.stub.before_reply[1]()
+                self.stub.replies = []
+                self.stub.before_reply = {1: start}
+                result = self.run_hook({"Path": str(self.tmp / "out/items.json"), "Content": source}, name="write_file")
+                pages = self.responses()
+                joined = state["head"] + "".join(p["content"] for p in pages)
+                self.assertTrue(source.startswith(joined))
+                self.assertEqual(pages[0]["StartChar"], len(state["head"]) + 1)  # no duplicated preview
+                sizes = [r["raw_bytes"] for r in self.stub.requests]
+                self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes))
+                self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+                outcomes[protocol] = (result["decision"], len(joined), sizes)
+        # GenAI fits the whole source exactly once under the original caps and reaches a verdict on it.
+        self.assertEqual(outcomes["genai"][0], "auto_approve")
+        self.assertEqual(outcomes["genai"][1], len(source))
+        # OpenAI's double-encoded tool results cost more: an honest ask about the unseen suffix, never approval.
+        self.assertIn(outcomes["openai"][0], ("auto_approve", "force_ask"))
+        if outcomes["openai"][0] == "auto_approve":
+            self.assertEqual(outcomes["openai"][1], len(source))
+
+    def test_continue_at_matches_view_file_lines_for_boundaries_unicode_and_nested_edits(self):
+        hook = self.load_hook()
+        cases = {"mid-line": "a" * 30 + "\n" + "文😀\"\\" * 10,
+                 "line-end": "a" * 19 + "\n" + "b" * 30,
+                 "crlf-split": "a" * 19 + "\r\n" + "b" * 30,
+                 "unicode-lines": "\n".join("第%d行 é😀 \"q\" \\" % i for i in range(20))}
+        for label, text in cases.items():
+            for limit in (5, 19, 20, 21, 40):
+                with self.subTest(case=label, limit=limit):
+                    shown, proposed = hook.page_large_strings({"Content": text, "Edits": [{"ReplacementContent": text}]}, limit)
+                    for item, key in ((shown["Content"], "Content"), (shown["Edits"][0]["ReplacementContent"], "Edits/0/ReplacementContent")):
+                        at = item["continue_at"]
+                        page = hook.inspect_file({"_proposed": proposed}, {"Path": hook.PROPOSED_PREFIX + key, "StartLine": at["StartLine"], "StartChar": at["StartChar"]})
+                        rest, pages = page["content"], 0
+                        while page.get("next_line") and pages < 50:
+                            page = hook.inspect_file({"_proposed": proposed}, {"Path": hook.PROPOSED_PREFIX + key, "StartLine": page["next_line"], "StartChar": page.get("next_char", 1)})
+                            rest += page["content"]
+                            pages += 1
+                        self.assertEqual(item["inline_head"] + rest, text)
+
 if __name__ == "__main__":
     unittest.main()
