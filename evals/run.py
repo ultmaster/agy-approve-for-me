@@ -381,7 +381,7 @@ def main():
     for n, rows in sorted(by_round.items()):
         mean = lambda key: statistics.mean(float(r.get(key) or 0) for r in rows)  # noqa: E731
         print(f"round {n}: {len(rows)} requests; mean files shown {mean('files_shown'):.1f}, content chars {mean('content_chars'):.0f}, "
-              f"request chars {mean('request_chars'):.0f}, seconds {mean('seconds'):.1f}")
+              f"request bytes {mean('request_bytes'):.0f}, seconds {mean('seconds'):.1f}")
     if seconds:
         seconds.sort()
         print(f"seconds per call: median {statistics.median(seconds):.1f}, p90 {seconds[int(len(seconds) * 0.9) - 1]:.1f}, max {seconds[-1]:.1f}")

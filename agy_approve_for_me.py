@@ -59,6 +59,13 @@ MAX_INSPECTION_BATCH = 8  # reads/listings in one model response
 MAX_INSPECTION_CALLS = 12  # reads/listings across all turns, including failed reads
 MAX_REQUEST_BYTES = 192 * 1024  # complete serialized request, including evidence and tool schemas
 MAX_TOTAL_REQUEST_BYTES = 512 * 1024  # all HTTP attempts; repeated context and retries count again
+# Requests are sent as UTF-8 JSON (wire_bytes); every byte limit above counts those encoded bytes.
+# The first request is fitted before sending (fit_first_request): long proposed file-write strings
+# are paged (lossless; proposed:// view paths) until it leaves room for one maximal view_file result,
+# and only if it still exceeds MAX_REQUEST_BYTES less FIRST_REQUEST_RESERVE are history, user turns
+# and instructions reduced, oldest/middle first, with each reduction marked in the context.
+FIRST_REQUEST_TARGET = MAX_REQUEST_BYTES - MAX_READ_BYTES - 16 * 1024
+FIRST_REQUEST_RESERVE = 4 * 1024  # room for the nudge and final-turn messages
 MAX_DIRECTORY_ENTRIES = 200
 MAX_TURNS = 4
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -741,8 +748,8 @@ def attribute_trajectory(event, records):
         return records
 
 
-def recent_actions(calls):
-    """Return bounded history, keeping newest calls and marking omitted earlier calls."""
+def recent_actions(calls, budget=MAX_HISTORY_CHARS):
+    """Return bounded history (`budget` characters), keeping newest calls and marking omitted earlier calls."""
     kept, total = [], 0
     for index in range(len(calls) - 1, -1, -1):
         call = calls[index]
@@ -752,7 +759,7 @@ def recent_actions(calls):
                  "args": {k: condense(v, MAX_HISTORY_VALUE_CHARS) if isinstance(v, str) else v for k, v in values.items()}}
         entry["result"] = call.get("result") or "execution not confirmed"
         size = len(json.dumps(entry, ensure_ascii=False))
-        dropped = bool(kept) and total + size > MAX_HISTORY_CHARS
+        dropped = total + size > budget and (bool(kept) or budget < MAX_HISTORY_CHARS)
         if dropped:
             break
         total += size
@@ -805,8 +812,8 @@ def read_confined(path, limit):
         os.close(leaf)
 
 
-def page_large_strings(args):
-    """Replace long string values (at any depth) with an inline head and a view_path.
+def page_large_strings(args, limit=PROPOSED_INLINE_CHARS):
+    """Replace string values longer than `limit` (at any depth) with an inline head and a view_path.
 
     Returns (shown_args, proposed) where proposed maps each view_path to the full text, which
     view_file serves with its normal line paging, read limits and inspection budget.
@@ -817,31 +824,34 @@ def page_large_strings(args):
             return {k: walk(v, pointer + [str(k)]) for k, v in value.items()}
         if isinstance(value, list):
             return [walk(v, pointer + [str(i)]) for i, v in enumerate(value)]
-        if isinstance(value, str) and len(value) > PROPOSED_INLINE_CHARS:
+        if isinstance(value, str) and len(value) > limit:
             path = PROPOSED_PREFIX + "/".join(pointer)
             proposed[path] = value
-            return {"inline_head": value[:PROPOSED_INLINE_CHARS], "total_chars": len(value),
+            return {"inline_head": value[:limit], "total_chars": len(value),
                     "total_lines": value.count("\n") + 1, "view_path": path}
         return value
     return walk(args, []), proposed
 
 
-def review_context(event, name, args, why):
+def review_context(event, name, args, why, limits=None):
     """Bounded initial evidence; no command parsing or file-content preselection.
 
     History is supplied for provenance, never as an authorization override. Unlike
     native internals, the hook cannot prove snapshot recovery or provide VCS state.
     """
-    records, start_omitted = read_transcript(event)
-    history = recent_actions(earlier_calls(attribute_trajectory(event, records), name, event.get("_original_args", args)))
+    limits = limits or {}
+    records, start_omitted = event["_records"] if "_records" in event else read_transcript(event)
+    calls = event["_calls"] if "_calls" in event else earlier_calls(attribute_trajectory(event, records), name, event.get("_original_args", args))
+    history = recent_actions(calls, limits.get("history", MAX_HISTORY_CHARS))
     return {"action": {"tool": name, "args": {k: v for k, v in args.items() if k != "toolSummary"}},
             "cwd": event.get("cwd") or os.getcwd(), "workspaces": event.get("workspacePaths") or [],
             "agent_artifact_dir": artifact_dir(event) or "", "why_reviewed": why,
             "execution_environment": "persistent host; authorized effects policy",
             "recent_agent_actions": history, "transcript_start_omitted": start_omitted,
-            "user_turns": user_turns(event, records),
+            "user_turns": user_turns(event, records, limits.get("user", 24000)),
             **delegated_context(event, records),
-            "standing_instructions": standing_instructions(event, name, args)}
+            "standing_instructions": standing_instructions(event, name, args, limits.get("instructions", 24000)),
+            **({"context_reduced_to_fit_request": limits["reduced"]} if limits.get("reduced") else {})}
 
 
 # agy wraps the delegated prompt as "...a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n%s\n</SYSTEM_MESSAGE>".
@@ -878,20 +888,21 @@ def delegated_context(event, records):
     return result
 
 
-def user_turns(event, records):
+def user_turns(event, records, budget=24000):
     """Bounded genuine user records, retaining first and newest turns with omission markers.
 
     Host lastUserInput is fallback only. Relayed/quoted instructions remain visible
     as data for the adjudicator to distinguish; no assistant turn becomes authority.
     """
-    turns = [condense(r["content"], 12000) for r in records
+    per_turn = max(min(12000, budget // 2), len(TRUNCATED) + 2)
+    turns = [condense(r["content"], per_turn) for r in records
              if r.get("type") == "USER_INPUT" and r.get("content")
              and r.get("source") in (None, "USER", "USER_EXPLICIT")]
     if not turns and event.get("lastUserInput"):
-        turns = [condense(event["lastUserInput"], 12000)]
+        turns = [condense(event["lastUserInput"], per_turn)]
     if not turns:
         return []
-    kept, budget = [], 24000 - len(turns[0])
+    kept, budget = [], budget - len(turns[0])
     for turn in reversed(turns[1:]):
         if len(turn) > budget:
             break
@@ -901,7 +912,7 @@ def user_turns(event, records):
     return turns[:1] + ([f"[{omitted} user turns omitted; restrictions unknown]"] if omitted else []) + kept
 
 
-def standing_instructions(event, name, args):
+def standing_instructions(event, name, args, budget=24000):
     """Read ancestor/root/cwd AGENTS.md, plus file-tool target ancestors.
 
     No recursive discovery or shell parsing. Nested instructions for targets reached
@@ -914,7 +925,7 @@ def standing_instructions(event, name, args):
         targets.append(os.path.dirname(resolve_target(event, args)[1]))
     for target in targets:
         dirs.update([pathlib.Path(target), *pathlib.Path(target).parents])
-    result, budget = [], 24000
+    result = []
     for directory in sorted(dirs, key=lambda p: (len(p.parts), str(p))):
         path = str(directory / "AGENTS.md")
         try:
@@ -1007,6 +1018,75 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
+def wire_bytes(body):
+    """The exact request body sent: UTF-8 JSON, non-ASCII text not \\u-escaped."""
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def attach_tools(body, protocol, offered):
+    """Offer `offered` tools for the next turn in the active protocol."""
+    if protocol == "genai":
+        body["tools"] = [{"functionDeclarations": offered}]
+        body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [t["name"] for t in offered]}}
+    else:
+        body["tools"] = [{"type": "function", "function": t} for t in offered]
+        body["tool_choice"] = "required"
+
+
+def fit_first_request(event, name, args, why):
+    """Build the first review request within the byte budgets; return (event, context, call, info).
+
+    Lossless first: a file write's long strings are paged (shorter inline heads) until the first
+    request leaves room for one maximal view_file result. Lossy only if still over the hard limit:
+    older history, then middle user turns, then instruction text, each reduction marked in the
+    context so the reviewer treats the omitted evidence as unknown. Commands are never paged.
+    """
+    records = read_transcript(event)
+    calls = earlier_calls(attribute_trajectory(event, records[0]), name, args)
+    event = {**event, "_records": records, "_calls": calls, "_original_args": args}
+    shown, proposed, limits = args, {}, {}
+    if len(json.dumps(args, ensure_ascii=False)) > MAX_ACTION_CHARS:
+        if name not in WRITE_TOOLS:
+            raise ValueError("action exceeds review limit")
+        shown, proposed = page_large_strings(args)
+
+    def build():
+        ev = {**event, "_proposed": proposed}
+        context = review_context(ev, name, shown, why, limits)
+        call = review_call(json.dumps(context, ensure_ascii=False))
+        probe = json.loads(json.dumps(call[2]))
+        attach_tools(probe, call[3], TOOLS)
+        return ev, context, call, len(wire_bytes(probe))
+
+    ev, context, call, size = build()
+    if name in WRITE_TOOLS:
+        for inline in (PROPOSED_INLINE_CHARS, 8000, 4000, 2000, 1000):
+            if size <= FIRST_REQUEST_TARGET:
+                break
+            paged, more = page_large_strings(args, inline)
+            if not more:
+                continue
+            shown, proposed = paged, more
+            ev, context, call, size = build()
+    # Paged content must still be readable, so with proposed content the first request is
+    # reduced to the target; otherwise only to the hard per-request limit.
+    hard = FIRST_REQUEST_TARGET if proposed else MAX_REQUEST_BYTES - FIRST_REQUEST_RESERVE
+    for key, steps in (("history", (16000, 8000, 4000, 0)), ("user", (12000, 6000, 3000)), ("instructions", (12000, 6000, 3000))):
+        for step in steps:
+            if size <= hard:
+                break
+            limits[key] = step
+            limits["reduced"] = limits.get("reduced", []) + [f"{key} limited to {step} characters"]
+            ev, context, call, size = build()
+    if sum(len(v) for v in proposed.values()) > MAX_PROPOSED_CHARS \
+            or len(json.dumps(shown, ensure_ascii=False)) > MAX_ACTION_CHARS:
+        raise ValueError("action exceeds review limit")
+    if size > MAX_REQUEST_BYTES - FIRST_REQUEST_RESERVE:
+        raise InspectionBudget("first review request exceeds budget after paging and marked reductions")
+    return ev, context, call, {"first_request_bytes": size, "proposed_chars": sum(len(v) for v in proposed.values()) or None,
+                               "context_reduced": limits.get("reduced")}
+
+
 def post_review(url, headers, body, cafile, deadline, record=None, usage=None):
     """POST the review and return (reply JSON, attempts). Retries one transient failure while
     RETRY_MIN_REMAINING_S of the deadline remain; raises the last error otherwise."""
@@ -1014,7 +1094,7 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None):
     if cafile:
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cafile)))
     opener = urllib.request.build_opener(*handlers)
-    data = json.dumps(body).encode()
+    data = wire_bytes(body)
     attempts = 0
     while True:
         if usage is not None:
@@ -1102,7 +1182,7 @@ def inspection_path(event, path):
     return real
 
 
-def inspect_file(event, args):
+def inspect_file(event, args, max_bytes=MAX_READ_BYTES):
     """Read a bounded line range of a regular UTF-8 file; never execute its contents.
 
     Up to 4 MiB is scanned to locate the requested lines. Larger offsets fail visibly.
@@ -1136,7 +1216,7 @@ def inspect_file(event, args):
     selected, used = [], 0
     for line in lines[start - 1:end]:
         length = len(line.encode("utf-8"))
-        if used + length > MAX_READ_BYTES:
+        if used + length > max_bytes:
             break
         selected.append(line)
         used += length
@@ -1145,6 +1225,36 @@ def inspect_file(event, args):
             "content": "".join(selected), "truncated": last < len(lines) or scan_truncated,
             "sha256": hashlib.sha256(data).hexdigest() if not scan_truncated else None,
             "next_line": last + 1 if last < len(lines) or scan_truncated else None}
+
+
+def result_wire_size(result, protocol):
+    """Bytes a tool result adds to the next request: GenAI embeds the object, OpenAI a JSON string."""
+    text = json.dumps(result, ensure_ascii=False)
+    return len((json.dumps(text, ensure_ascii=False) if protocol == "openai" else text).encode("utf-8")) + 128
+
+
+def fitted_result(event, tool, arguments, share, protocol):
+    """Run one inspection whose result fits `share` bytes of the next request.
+
+    A file read is shortened (normal truncation with next_line) until it fits; content is
+    never silently dropped. When no useful room remains, an error result tells the reviewer
+    the evidence was not shown so it can ask rather than assume.
+    """
+    if tool == "list_dir":
+        result = inspect_directory(event, arguments)
+        if result_wire_size(result, protocol) > share:
+            raise ValueError("request budget leaves no room for this listing; evidence not shown")
+        return result
+    cap = min(MAX_READ_BYTES, share)
+    for _ in range(6):
+        if cap < 256:
+            break
+        result = inspect_file(event, arguments, cap)
+        size = result_wire_size(result, protocol)
+        if size <= share:
+            return result
+        cap = int(cap * share / size * 0.9)
+    raise ValueError("request budget leaves no room for more file content; evidence not shown")
 
 
 def inspect_directory(event, args):
@@ -1239,18 +1349,8 @@ def model_review(event, name, args, why):
         signal.signal(signal.SIGALRM, on_alarm)
         signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - time.monotonic()))
     try:
-        shown_args = args
-        if len(json.dumps(args, ensure_ascii=False)) > MAX_ACTION_CHARS:
-            if name not in WRITE_TOOLS:
-                raise ValueError("action exceeds review limit")
-            shown_args, proposed = page_large_strings(args)
-            if sum(len(v) for v in proposed.values()) > MAX_PROPOSED_CHARS \
-                    or len(json.dumps(shown_args, ensure_ascii=False)) > MAX_ACTION_CHARS:
-                raise ValueError("action exceeds review limit")
-            event = {**event, "_proposed": proposed, "_original_args": args}
-            fields["proposed_chars"] = sum(len(v) for v in proposed.values())
-        context = review_context(event, name, shown_args, why)
-        url, headers, body, protocol, cafile = review_call(json.dumps(context, ensure_ascii=False))
+        event, context, (url, headers, body, protocol, cafile), info = fit_first_request(event, name, args, why)
+        fields.update({k: v for k, v in info.items() if v})
         total_bytes, nudged, initial_empty = 0, False, False
         for turn in range(1, MAX_TURNS + 1):
             if time.monotonic() >= deadline:
@@ -1258,13 +1358,8 @@ def model_review(event, name, args, why):
             if turn == MAX_TURNS:
                 loop_message(body, protocol, FINAL_TURN.replace("reversible=false", "decision=ask"))
             offered = TOOLS if turn < MAX_TURNS and not nudged else TOOLS[-1:]
-            if protocol == "genai":
-                body["tools"] = [{"functionDeclarations": offered}]
-                body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [t["name"] for t in offered]}}
-            else:
-                body["tools"] = [{"type": "function", "function": t} for t in offered]
-                body["tool_choice"] = "required"
-            record = {"turn": turn, "request_chars": len(json.dumps(body)), "attempts": 0, "tools": []}
+            attach_tools(body, protocol, offered)
+            record = {"turn": turn, "request_bytes": len(wire_bytes(body)), "attempts": 0, "tools": []}
             rounds.append(record)
             started = time.monotonic()
             try:
@@ -1305,6 +1400,11 @@ def model_review(event, name, args, why):
                 if inspections > MAX_INSPECTION_BATCH or fields["inspection_calls"] + inspections > MAX_INSPECTION_CALLS:
                     raise InspectionBudget("inspection call budget exceeded; requested batch not read")
             results = []
+            # Remaining room for this turn's results: the next request must stay within
+            # MAX_REQUEST_BYTES less the nudge/final reserve, so reads are shortened to fit
+            # (normal truncation with next_line) and the room is shared across the batch.
+            base = len(wire_bytes(body)) + len(json.dumps(message, ensure_ascii=False).encode()) + 512
+            pending = sum(c["name"] in {"view_file", "list_dir"} for c in calls)
             for call in calls:
                 tool, arguments = call["name"], call["args"]
                 if tool == "submit_verdict":
@@ -1317,7 +1417,10 @@ def model_review(event, name, args, why):
                 try:
                     if total_bytes >= MAX_INSPECTION_BYTES:
                         raise InspectionBudget("inspection result byte budget exhausted")
-                    result = inspect_file(event, arguments) if tool == "view_file" else inspect_directory(event, arguments)
+                    # The review-wide MAX_INSPECTION_BYTES stays a hard stop (below); only the
+                    # per-request room shortens reads.
+                    room = MAX_REQUEST_BYTES - FIRST_REQUEST_RESERVE - base
+                    result = fitted_result(event, tool, arguments, room // max(pending, 1), protocol)
                     size = len(json.dumps(result, ensure_ascii=False).encode())
                     if size > MAX_INSPECTION_BYTES - total_bytes:
                         raise InspectionBudget("inspection result byte budget exceeded; result not submitted")
@@ -1325,6 +1428,8 @@ def model_review(event, name, args, why):
                     fields["inspection_bytes"] = total_bytes
                 except (OSError, ValueError, NotRegular) as error:
                     result = {"error": str(error)[:300], "error_type": type(error).__name__}
+                pending -= 1
+                base += result_wire_size(result, protocol)
                 # Content stays exclusively in the model conversation; logs record requests,
                 # errors, truncation and digests, not inspected text or directory entries.
                 record["tools"].append({"name": tool, "args": arguments,

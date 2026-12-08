@@ -54,8 +54,10 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        self.server.requests.append({"path": self.path, "headers": dict(self.headers), "body": body,
+                                     "raw_bytes": len(raw), "raw_text": raw.decode("utf-8")})
         if len(self.server.requests) in self.server.before_reply:
             self.server.before_reply[len(self.server.requests)]()
         status = self.server.statuses.pop(0) if self.server.statuses else self.server.status
@@ -1244,6 +1246,151 @@ class HookTest(unittest.TestCase):
         self.run_hook({"Path": str(target), "Content": head * 4}, name="write_file")
         self.assertEqual(self.responses()[-1]["error_type"], "FileNotFoundError")
 
+
+    # --- #189: UTF-8 wire bytes, first-request fitting for large Unicode writes and long histories ---
+
+    CJK = "评测体系调研与审阅报告：独立评审结论、证据链、风险与建议。"
+
+    def cjk_text(self, chars, marker=""):
+        line = "## 第{0}节 " + self.CJK * 3 + "\n"
+        text, i = "", 0
+        while len(text) < chars:
+            text += line.format(i)
+            i += 1
+        return text[:chars - len(marker)] + marker
+
+    def long_cjk_history(self, calls=60):
+        records = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0,
+                    "content": "<USER_REQUEST>\n" + self.cjk_text(9000) + "\n不要推送或发布任何内容。\n</USER_REQUEST>"}]
+        for k in range(calls):
+            records.append({"type": "PLANNER_RESPONSE", "step_index": 1 + 2 * k, "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python3 tools/note.py --text '" + self.cjk_text(1200) + "'", "BypassSandbox": True}}]})
+            records.append({"type": "GENERIC", "step_index": 2 + 2 * k, "status": "DONE", "content": "Command exited with code 0."})
+        return records
+
+    def test_incident_shape_large_cjk_write_gets_bounded_first_request_both_protocols(self):
+        hook = self.load_hook()
+        content = self.cjk_text(37493, marker="\n结尾标记-TAIL-MARKER\n")
+        args = {"Path": str(self.tmp / "outside/独立评审报告-agy.zh-CN.md"), "Content": content, "Overwrite": True}
+        # Pre-fix shape: under the 64,000-character action cap, but ASCII-escaped JSON far above it.
+        self.assertLess(len(json.dumps(args, ensure_ascii=False)), hook.MAX_ACTION_CHARS)
+        self.assertGreater(len(json.dumps(args)), 128 * 1024)
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.write_transcript(*self.long_cjk_history())
+                path = hook.PROPOSED_PREFIX + "Content"
+
+                def follow_next_line():
+                    # The reviewer continues from the hook's own next_line, as a model would.
+                    last = self.responses(-1)[-1]
+                    self.stub.replies[0] = [read(path, StartLine=last["next_line"])] if last.get("next_line") else verdict()
+                self.stub.before_reply = {2: follow_next_line, 3: follow_next_line}
+                self.stub.replies = [[read(path)], [read(path)], [read(path)], verdict()]
+                result = self.run_hook(args, name="write_file")
+                self.assertEqual(result["decision"], "auto_approve", self.entries()[-1])
+                sizes = [r["raw_bytes"] for r in self.stub.requests]
+                self.assertIn(len(sizes), (3, 4))
+                self.assertLessEqual(sizes[0], hook.FIRST_REQUEST_TARGET)
+                self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes), sizes)
+                self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+                self.assertIn(self.CJK, self.stub.requests[0]["raw_text"])  # UTF-8 on the wire, not \\u escapes
+                self.assertNotIn("\\u8bc4", self.stub.requests[0]["raw_text"])
+                pages = "".join(r.get("content", "") for r in self.responses())
+                self.assertIn("TAIL-MARKER", pages)  # the remainder is reachable and was read
+                entry = self.entries()[-1]
+                self.assertLessEqual(entry["rounds"][0]["request_bytes"], hook.FIRST_REQUEST_TARGET)
+                self.assertEqual(entry["proposed_chars"], len(content))
+                self.assertNotIn("TAIL-MARKER", self.log.read_text())
+
+    def test_nested_unicode_replacements_and_emoji_are_paged_and_bounded(self):
+        hook = self.load_hook()
+        chunk = self.cjk_text(14000) + "😀" * 2000
+        args = {"Path": str(self.tmp / "outside/notes.md"),
+                "Edits": [{"TargetContent": "旧", "ReplacementContent": chunk}, {"TargetContent": "旧2", "ReplacementContent": chunk}]}
+        self.stub.replies = [[read(hook.PROPOSED_PREFIX + "Edits/1/ReplacementContent")], verdict()]
+        self.assertEqual(self.run_hook(args, name="edit_file")["decision"], "auto_approve")
+        shown = self.review_context(0)["action"]["args"]["Edits"]
+        self.assertEqual({e["ReplacementContent"]["view_path"] for e in shown},
+                         {hook.PROPOSED_PREFIX + "Edits/0/ReplacementContent", hook.PROPOSED_PREFIX + "Edits/1/ReplacementContent"})
+        self.assertTrue(all(r["raw_bytes"] <= hook.MAX_REQUEST_BYTES for r in self.stub.requests))
+        self.assertIn("😀", self.responses()[-1]["content"])
+
+    def test_long_unicode_context_is_reduced_with_markers_not_dropped_silently(self):
+        hook = self.load_hook()
+        records = self.long_cjk_history(calls=40)
+        records += [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 500 + i,
+                     "content": self.cjk_text(11000) + ("\n最新要求：只在本机运行。" if i == 5 else "")} for i in range(6)]
+        self.write_transcript(*records)
+        (self.work / "AGENTS.md").write_text(self.cjk_text(23000) + "\n禁止绕过沙箱。\n")
+        self.bypass("python3 tools/report.py")
+        self.assertLessEqual(self.stub.requests[-1]["raw_bytes"], hook.MAX_REQUEST_BYTES - hook.FIRST_REQUEST_RESERVE)
+        context = self.review_context()
+        self.assertIn("context_reduced_to_fit_request", context)
+        turns = json.dumps(context["user_turns"], ensure_ascii=False)
+        self.assertIn("不要推送或发布任何内容", turns)  # the first (task) turn is kept
+        self.assertIn("最新要求：只在本机运行", turns)  # the newest turn is kept
+        self.assertTrue(any("omitted" in str(x) for x in context["user_turns"]) or "truncated" in turns)
+        self.assertTrue(any("omitted" in str(x) for x in context["recent_agent_actions"]))
+        self.assertEqual(self.entries()[-1]["context_reduced"], context["context_reduced_to_fit_request"])
+
+    def test_commands_are_never_paged_and_oversized_unicode_commands_ask_before_any_request(self):
+        hook = self.load_hook()
+        command = "cat <<'EOF' > /tmp/x\n" + (self.CJK * 3000)[:63000] + "\nEOF"
+        self.assertLess(len(json.dumps({"CommandLine": command}, ensure_ascii=False)), hook.MAX_ACTION_CHARS)
+        self.assertEqual(self.bypass(command)["decision"], "force_ask")
+        self.assertEqual(self.stub.requests, [])
+        self.assertIn("first review request exceeds budget", self.entries()[-1]["failure"])
+        self.assertNotIn("technical_stop", self.entries()[-1])
+        # A moderate Unicode command is sent whole, never replaced by an inline head.
+        moderate = "echo '" + self.cjk_text(8000) + "'"
+        self.bypass(moderate)
+        self.assertEqual(self.review_context()["action"]["args"]["CommandLine"], moderate)
+
+    def test_multi_turn_unicode_reads_stay_within_request_and_total_budgets(self):
+        hook = self.load_hook()
+        for i in range(3):
+            (self.work / f"doc{i}.md").write_text(self.cjk_text(30000))
+        self.write_transcript(*self.long_cjk_history(calls=20))
+        self.stub.replies = [[read(self.work / "doc0.md")], [read(self.work / "doc1.md")], [read(self.work / "doc2.md")], verdict()]
+        decision = self.bypass("python3 build.py doc0.md doc1.md doc2.md")["decision"]
+        sizes = [r["raw_bytes"] for r in self.stub.requests]
+        self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes), sizes)
+        self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+        entry = self.entries()[-1]
+        if decision == "auto_approve":
+            self.assertEqual(len(sizes), 4)
+        else:  # a budget stop after inspection began is a retryable technical stop, never an approval
+            self.assertEqual(decision, "deny")
+            self.assertTrue(entry.get("technical_stop"))
+            self.assertIn("budget", entry["failure"])
+
+    def test_nudge_and_final_turns_fit_after_a_fitted_unicode_first_request(self):
+        hook = self.load_hook()
+        self.write_transcript(*self.long_cjk_history())
+        args = {"Path": str(self.tmp / "outside/报告.md"), "Content": self.cjk_text(60000)}
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.stub.replies = ["No tool call yet.", verdict(False, reason="Remainder not inspected.")]
+                self.assertEqual(self.run_hook(args, name="write_file")["decision"], "force_ask")
+                self.assertEqual(len(self.stub.requests), 2)  # initial + native nudge, both sent
+                self.assertTrue(all(r["raw_bytes"] <= hook.MAX_REQUEST_BYTES for r in self.stub.requests))
+                self.stub.requests.clear()
+                path = hook.PROPOSED_PREFIX + "Content"
+                self.stub.replies = [[read(path)], [read(path, StartLine=200)], [read(path, StartLine=400)], verdict()]
+                decision = self.run_hook(args, name="write_file")["decision"]
+                sizes = [r["raw_bytes"] for r in self.stub.requests]
+                self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes), sizes)
+                self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+                if len(sizes) == 4:
+                    self.assertEqual(decision, "auto_approve")  # final verdict-only turn reached
+                    self.assertIn("This is your final turn", json.dumps(self.stub.requests[-1]["body"], ensure_ascii=False))
+                else:
+                    self.assertEqual(decision, "deny")
+                    self.assertTrue(self.entries()[-1]["technical_stop"])
 
 if __name__ == "__main__":
     unittest.main()
