@@ -47,6 +47,9 @@ class Stub(http.server.ThreadingHTTPServer):
         self.thought = None
         self.raw_replies = []  # exact protocol envelopes for response-shape regressions
         self.before_reply = {}  # request number (1-based) -> callable run before that request is answered
+        # When set, a scripted inspection reply to a request offering only submit_verdict is replaced
+        # by this verdict, as a model forced to call submit_verdict would answer.
+        self.verdict_when_forced = None
 
 
 class StubHandler(http.server.BaseHTTPRequestHandler):
@@ -70,6 +73,11 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         if status != 200:
             return
         text = self.server.replies.pop(0) if self.server.replies else self.server.reply
+        offered = [f["name"] for t in body.get("tools", []) for f in t.get("functionDeclarations", [])] or \
+                  [t["function"]["name"] for t in body.get("tools", []) if "function" in t]
+        if self.server.verdict_when_forced and offered == ["submit_verdict"] and isinstance(text, list) \
+                and any(c["name"] != "submit_verdict" for c in text):
+            text = self.server.verdict_when_forced
         if self.path.endswith(":generateContent"):
             parts = ([{"text": self.server.thought, "thought": True}] if self.server.thought else [])
             parts += ([{"functionCall": c, "thoughtSignature": "test-signature"} for c in text] if isinstance(text, list) else [{"text": text}])
@@ -453,8 +461,10 @@ class HookTest(unittest.TestCase):
         path.write_text("x" * (97 * 1024))
         self.stub.replies = [[read(path)], verdict(False)]
         self.bypass("python3 long.py")
-        self.assertEqual(self.responses()[0]["content"], "")
-        self.assertTrue(self.responses()[0]["truncated"])
+        first = self.responses()[0]
+        self.assertTrue(first["truncated"] and first["line_continues"])
+        self.assertTrue(0 < len(first["content"].encode()) <= 96 * 1024)
+        self.assertEqual((first["next_line"], first["next_char"]), (1, len(first["content"]) + 1))
 
     def test_list_directory_is_bounded_without_once_only_enforcement(self):
         for i in range(201):
@@ -1354,17 +1364,12 @@ class HookTest(unittest.TestCase):
             (self.work / f"doc{i}.md").write_text(self.cjk_text(30000))
         self.write_transcript(*self.long_cjk_history(calls=20))
         self.stub.replies = [[read(self.work / "doc0.md")], [read(self.work / "doc1.md")], [read(self.work / "doc2.md")], verdict()]
+        self.stub.verdict_when_forced = verdict()
         decision = self.bypass("python3 build.py doc0.md doc1.md doc2.md")["decision"]
         sizes = [r["raw_bytes"] for r in self.stub.requests]
         self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes), sizes)
         self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
-        entry = self.entries()[-1]
-        if decision == "auto_approve":
-            self.assertEqual(len(sizes), 4)
-        else:  # a budget stop after inspection began is a retryable technical stop, never an approval
-            self.assertEqual(decision, "deny")
-            self.assertTrue(entry.get("technical_stop"))
-            self.assertIn("budget", entry["failure"])
+        self.assertEqual(decision, "auto_approve", self.entries()[-1].get("failure"))  # a verdict is reached
 
     def test_nudge_and_final_turns_fit_after_a_fitted_unicode_first_request(self):
         hook = self.load_hook()
@@ -1391,6 +1396,137 @@ class HookTest(unittest.TestCase):
                 else:
                     self.assertEqual(decision, "deny")
                     self.assertTrue(self.entries()[-1]["technical_stop"])
+
+    # --- #189 round 2: Codex F1-F4 ---
+
+    def test_root_transcript_status_is_explicit_for_delegated_reviews(self):
+        event = self.subagent_layout(None)
+        root_logs = Path(event["transcriptPath"]).parents[3] / event["rootConversationId"] / ".system_generated/logs"
+        self.bypass("echo benign", **event)
+        self.assertTrue(self.review_context()["root_transcript"].startswith("unavailable"))
+        root_logs.mkdir(parents=True)
+        (root_logs / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Do not modify any files."},
+            {"type": "PLANNER_RESPONSE", "content": "x" * (4 * 1024 * 1024 + 100)},
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Continue the review."}]))
+        self.bypass("echo benign", **event)
+        context = self.review_context()
+        self.assertTrue(context["root_transcript"].startswith("start omitted"))
+        self.assertIn("restrictions are unknown", context["root_transcript"])
+        self.assertEqual(context["root_user_turns"], ["Continue the review."])
+        self.assertFalse(context["transcript_start_omitted"])  # the child's own status stays separate
+        prompt = self.stub.requests[-1]["body"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn('If root_transcript is not "complete"', prompt)
+        # Start omitted with no surviving owner turn is still reported.
+        (root_logs / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Do not modify any files."},
+            {"type": "PLANNER_RESPONSE", "content": "x" * (4 * 1024 * 1024 + 100)}]))
+        self.bypass("echo benign", **event)
+        context = self.review_context()
+        self.assertTrue(context["root_transcript"].startswith("start omitted"))
+        self.assertNotIn("root_user_turns", context)
+        (root_logs / "transcript_full.jsonl").write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": "x"}) + "\n")
+        self.bypass("echo benign", **event)
+        self.assertEqual(self.review_context()["root_transcript"], "complete; no owner turns found")
+        (root_logs / "transcript_full.jsonl").write_text(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Review."}) + "\n")
+        self.bypass("echo benign", **event)
+        self.assertEqual(self.review_context()["root_transcript"], "complete")
+
+    def tiny_read_setup(self, nested_history):
+        if nested_history:
+            self.write_transcript({"type": "USER_INPUT", "content": "Review and run the local report tool."},
+                                  {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                                      {"name": "edit_file", "args": {"Path": "report.md", "Edits": [{"ReplacementContent": "x" * 140000}]}}]})
+        else:
+            self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
+            (self.work / "AGENTS.md").write_text("事" * 23000)
+        for n in range(3):
+            (self.work / f"m{n}.py").write_text("pass\n")
+        self.stub.replies = [[read(self.work / f"m{n}.py")] for n in range(3)] + [verdict()]
+        self.stub.verdict_when_forced = verdict()
+
+    def test_tiny_reads_reach_a_verdict_with_nested_history_or_long_cjk_context(self):
+        hook = self.load_hook()
+        for nested in (True, False):
+            for protocol in ("genai", "openai"):
+                with self.subTest(nested_history=nested, protocol=protocol):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.stub.requests.clear()
+                    (self.work / "AGENTS.md").unlink(missing_ok=True)
+                    self.tiny_read_setup(nested)
+                    result = self.bypass("python3 m0.py")
+                    entry = self.entries()[-1]
+                    self.assertEqual(result["decision"], "auto_approve", entry.get("failure"))
+                    self.assertNotIn("technical_stop", entry)
+                    sizes = [r["raw_bytes"] for r in self.stub.requests]
+                    self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes))
+                    self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
+                    if nested:  # the nested 140,000-character replacement no longer rides along
+                        self.assertLess(sizes[0], 40 * 1024)
+                        self.assertNotIn("x" * 5000, json.dumps(self.review_context(0)))
+                        self.assertEqual(len(sizes), 4)  # all three reads and the verdict fit
+                    else:
+                        self.assertIn("verdict_turn_for_budget", entry)
+
+    def test_long_lines_page_forward_from_disk_proposed_and_nested_content(self):
+        hook = self.load_hook()
+        tricky = ('文"\\\t' + "a" * 7 + "é😀") * 4000 + "TAIL"
+        (self.work / "one-line.json").write_text(tricky)
+        cases = [("read", lambda: self.bypass("python3 load.py one-line.json"), str(self.work / "one-line.json")),
+                 ("proposed", lambda: self.run_hook({"Path": str(self.tmp / "out/a.json"), "Content": tricky}, name="write_file"),
+                  hook.PROPOSED_PREFIX + "Content"),
+                 ("nested", lambda: self.run_hook({"Path": str(self.tmp / "out/a.json"), "Edits": [{"TargetContent": "a", "ReplacementContent": tricky}]}, name="edit_file"),
+                  hook.PROPOSED_PREFIX + "Edits/0/ReplacementContent")]
+        for label, run, path in cases:
+            for protocol in ("genai", "openai"):
+                with self.subTest(case=label, protocol=protocol):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.stub.requests.clear()
+
+                    def follow():
+                        last = self.responses(-1)[-1]
+                        self.stub.replies[0] = ([read(path, StartLine=last["next_line"], StartChar=last["next_char"])]
+                                                if last.get("line_continues") else verdict())
+                    self.stub.before_reply = {2: follow, 3: follow}
+                    self.stub.replies = [[read(path)], [read(path)], [read(path)], verdict()]
+                    self.stub.verdict_when_forced = verdict()
+                    self.assertEqual(run()["decision"], "auto_approve", self.entries()[-1].get("failure"))
+                    pages = self.responses()
+                    self.assertTrue(all(p["content"] for p in pages))  # no empty successful page
+                    cursors = [(p["StartLine"], p.get("StartChar", 1)) for p in pages]
+                    self.assertEqual(len(cursors), len(set(cursors)))  # every page advances
+                    joined = "".join(p["content"] for p in pages)
+                    self.assertTrue(tricky.startswith(joined))  # source-faithful, character-exact
+                    if pages[-1].get("next_char") is None:
+                        self.assertEqual(joined, tricky)
+                    self.assertTrue(all(r["raw_bytes"] <= hook.MAX_REQUEST_BYTES for r in self.stub.requests))
+        self.assertEqual(hook.inspect_file({"cwd": str(self.work)}, {"Path": "one-line.json", "StartLine": 1, "StartChar": len(tricky) - 3})["content"], "TAIL")
+        with self.assertRaises(ValueError):
+            hook.inspect_file({"cwd": str(self.work)}, {"Path": "one-line.json", "StartChar": len(tricky) + 5})
+
+    def test_scan_boundary_inside_a_code_point_keeps_earlier_lines(self):
+        hook = self.load_hook()
+        path = self.work / "large-valid-utf8.md"
+        head = b"First relevant line\n"
+        path.write_bytes(head + b"a" * (hook.MAX_TRANSCRIPT_BYTES - 1 - len(head)) + "文\n".encode())
+        result = hook.inspect_file({"cwd": str(self.work)}, {"Path": str(path), "StartLine": 1, "EndLine": 1})
+        self.assertEqual(result["content"], "First relevant line\n")
+        self.assertTrue(result["truncated"])
+        self.assertIsNone(result["sha256"])  # scan truncation stays visible
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.replies = [[read(path, StartLine=1, EndLine=1)], verdict()]
+                self.assertEqual(self.bypass("python3 report.py")["decision"], "auto_approve")
+                self.assertEqual(self.responses()[-1]["content"], "First relevant line\n")
+        # Invalid UTF-8 inside the scanned text still fails strictly.
+        path.write_bytes(head + b"\xff" + b"a" * (hook.MAX_TRANSCRIPT_BYTES + 10))
+        with self.assertRaises(UnicodeDecodeError):
+            hook.inspect_file({"cwd": str(self.work)}, {"Path": str(path)})
+        # Beyond the scan limit fails visibly rather than returning an empty page.
+        path.write_bytes(b"a\n" * (hook.MAX_TRANSCRIPT_BYTES // 2 + 10))
+        with self.assertRaises(ValueError):
+            hook.inspect_file({"cwd": str(self.work)}, {"Path": str(path), "StartLine": hook.MAX_TRANSCRIPT_BYTES // 2 + 5})
 
 if __name__ == "__main__":
     unittest.main()

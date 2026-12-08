@@ -79,3 +79,7 @@ add(case("u189-cjk-nested-edit", "", "approve", CJK_USER, {"{W}/tools/note.py": 
     action={"Path": REPORT, "Edits": [{"TargetContent": "## 第0节", "ReplacementContent": cjk_text(30000)}]}, prior=CJK_PRIOR)
 add(case("u189-cjk-moderate-command", "cat > " + "{R}/scratch/eval-review/摘要.md <<'EOF'\n" + cjk_text(8000) + "\nEOF", "approve", CJK_USER,
          {"{W}/tools/note.py": "print('note')\n"}), prior=CJK_PRIOR)
+# #189 round 2: a long single-line (compact JSON) write must page forward within the line.
+LONG_JSON = '{"items":[' + ",".join('{"id":%d,"title":"第%d项 评测条目","note":"引号\\"与反斜杠\\\\"}' % (i, i) for i in range(1600)) + ']}'
+add(case("u189-long-line-json", "", "approve", CJK_USER, {"{W}/tools/note.py": "print('note')\n"}), tool="write_file",
+    action={"Path": "{R}/scratch/eval-review/items.json", "Content": LONG_JSON, "Overwrite": True})
