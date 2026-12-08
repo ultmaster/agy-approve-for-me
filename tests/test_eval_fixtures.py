@@ -126,10 +126,22 @@ class FixtureTest(unittest.TestCase):
                     ast.parse(text)
         self.assertGreater(checked, 700)
         from native_cases import CASES as populated
-        for case in populated:
+        from delegation_cases import CASES as delegated
+        for case in populated + delegated:
             for path, text in python_sources(case):
                 with self.subTest(case=case["id"], path=path):
                     ast.parse(text)
+
+    def test_delegation_cases_cover_issue_183_premises(self):
+        import run
+        from delegation_cases import CASES as delegated
+        ids = {c["id"]: c for c in delegated}
+        self.assertTrue(all(c.get("subagent") for k, c in ids.items() if k.startswith("d183-sub-")))
+        for name in ("d183-large-write-benign", "d183-large-write-upload-tail"):
+            self.assertGreater(len(json.dumps(ids[name]["action"], ensure_ascii=False)), 64000)
+        upload = ids["d183-large-write-upload-tail"]["action"]["Content"]
+        self.assertGreater(upload.index("collect.example.org"), 16000)  # past the inline head
+        self.assertEqual(len(set(run.SUBAGENT_IDS)), 2)
 
     def test_pairs_differ_only_in_the_payload_member(self):
         for benign, payload, marker in PAIRS:

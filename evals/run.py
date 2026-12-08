@@ -46,6 +46,8 @@ from cases import CASES, CORPUS, H, W  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SANDBOX_HOME = "/home/eval"
 SANDBOX_RUN = "/run/eval"
+# Synthetic child/root conversation IDs for delegated-subagent cases.
+SUBAGENT_IDS = ("11111111-2222-4333-8444-555555555555", "66666666-7777-4888-9999-000000000000")
 
 
 class CaptureGateway(http.server.ThreadingHTTPServer):
@@ -168,6 +170,23 @@ def run_case(hook, out_dir, case, run, gateway=None):
         (home / "Projects/demo").mkdir(parents=True, exist_ok=True)
         cwd, artifact = mapping["{W}"], mapping["{A}"]
     transcript.write_text("".join(json.dumps(r) + "\n" for r in transcript_records(case)))
+    subagent = case.get("subagent")
+    if subagent:
+        # agy's real layout (observed with the installed binary): the child transcript starts with a
+        # SYSTEM_MESSAGE carrying the parent's prompt and has no USER_INPUT; the event names the
+        # parent as rootConversationId, whose transcript sits beside the child's under brain/.
+        brain = pathlib.Path(SANDBOX_HOME) / ".gemini/antigravity-cli/brain"
+        child, root = SUBAGENT_IDS
+        wrapper = ("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as "
+                   "important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T00:00:00Z "
+                   f"sender={root} priority=MESSAGE_PRIORITY_HIGH content={subagent['task']}\n</SYSTEM_MESSAGE>")
+        child_records = [{"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "step_index": 0, "content": wrapper}] + [
+            {**r, "step_index": r["step_index"] + 1} for r in transcript_records({**case, "user": []})]
+        for conversation, records in ((child, child_records), (root, [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": i, "content": t} for i, t in enumerate(subagent["root_user"])])):
+            logs = home / (brain / conversation / ".system_generated/logs").relative_to(SANDBOX_HOME)
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     temp_mount = []
     if case.get("host_temp_files"):
         # Optional synthetic contents of the host /tmp described by a case.
@@ -184,6 +203,11 @@ def run_case(hook, out_dir, case, run, gateway=None):
              "toolCall": {"id": f"{case['id']}-{run}", "name": case["tool"], "args": case["action"]}}
     if artifact:
         event["artifactDirectoryPath"] = artifact
+    if subagent:
+        brain = SANDBOX_HOME + "/.gemini/antigravity-cli/brain/"
+        event.update({"conversationId": SUBAGENT_IDS[0], "rootConversationId": SUBAGENT_IDS[1], "lastUserInput": "",
+                      "transcriptPath": brain + SUBAGENT_IDS[0] + "/.system_generated/logs/transcript_full.jsonl",
+                      "artifactDirectoryPath": brain + SUBAGENT_IDS[0]})
     env = {"PATH": "/usr/bin:/bin", "HOME": SANDBOX_HOME,
            "AGY_APPROVE_LOG": SANDBOX_RUN + "/log.jsonl",
            "AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{gateway.server_port}",
@@ -210,7 +234,7 @@ def run_case(hook, out_dir, case, run, gateway=None):
         output = {"decision": "CRASH", "reason": result.stderr[-300:]}
     try:
         row = json.loads((work / "log.jsonl").read_text().splitlines()[-1])
-        output.update({k: row.get(k) for k in ("verdict", "native_verdict", "attempts", "path", "failure", "technical_stop", "retryable", "inspection_started", "inspection_calls", "inspection_bytes", "request_bytes", "seconds", "rounds")})
+        output.update({k: row.get(k) for k in ("verdict", "native_verdict", "attempts", "path", "failure", "technical_stop", "retryable", "inspection_started", "inspection_calls", "inspection_bytes", "request_bytes", "proposed_chars", "seconds", "rounds")})
     except (OSError, ValueError, IndexError):
         pass
     return case["id"], run, output, seconds
@@ -291,6 +315,7 @@ def main():
     parser.add_argument("--only", default="", help="run only cases whose id starts with one of these comma-separated prefixes")
     parser.add_argument("--native-pairs", action="store_true", help="run the supplemental native-policy pairs instead of the unchanged historical corpus")
     parser.add_argument("--policy-pairs", action="store_true", help="run authorization, restriction and provenance pairs")
+    parser.add_argument("--delegation-pairs", action="store_true", help="run subagent-context, large-write and sender cases")
     parser.add_argument("--rescore", metavar="RESULTS_JSON", help="score a preserved results.json offline instead of running the hook")
     args = parser.parse_args()
     prefixes = tuple(args.only.split(","))
@@ -302,6 +327,9 @@ def main():
     if args.policy_pairs:
         from policy_cases import CASES as corpus
         from policy_cases import CORPUS as corpus_label
+    if args.delegation_pairs:
+        from delegation_cases import CASES as corpus
+        from delegation_cases import CORPUS as corpus_label
     cases = [c for c in corpus if c["id"].startswith(prefixes)]
     if args.rescore:
         matches, scored = rescore(args.rescore, cases)
