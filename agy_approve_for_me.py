@@ -84,10 +84,11 @@ WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "create_file", "repla
 
 # Same-conversation reuse of a reviewed write (README "Reviewed file reuse"). When a model review
 # approves a write_file whose complete Content it was shown, the target's canonical path and the
-# SHA-256 of Content's UTF-8 bytes are remembered for that conversation in private local state. A
-# later review in the same conversation that references or views that file is told, instead of being
-# sent the bytes again, that the file's current bytes are verified identical to that approved content.
-# This is evidence about file contents only: it never decides an action and never skips a review.
+# SHA-256 of Content's UTF-8 bytes are remembered for that conversation in private local state. When
+# a later review in the same conversation asks view_file for that exact resolved file, it is told,
+# instead of being sent the bytes again, that the file's current bytes are verified identical to that
+# approved content. This is evidence about file contents only: it never decides an action and never
+# skips a review.
 WRITE_FILE_KEYS = {"Path", "TargetFile", "Content", "Overwrite", "Append", "toolSummary"}  # all with known meaning
 MEMO_MAX_FILE_BYTES = 4 * MAX_PROPOSED_CHARS  # largest UTF-8 encoding of a reviewable proposed text
 MEMO_MAX_ENTRIES = 64  # files remembered per conversation; the oldest recorded are dropped first
@@ -95,12 +96,12 @@ MEMO_MAX_STATE_BYTES = 512 * 1024  # a larger conversation state file is treated
 MEMO_MAX_CONVERSATIONS = 256  # conversation state files kept; the least recently written are removed
 MEMO_TTL_S = 7 * 24 * 3600  # entries older than this are ignored, state files older than this removed
 MEMO_LOCK_WAIT_S = 2.0  # wait for concurrent recorders at most this long, then skip recording
-MEMO_HASH_BUDGET = 16 * 1024 * 1024  # file bytes hashed per review to verify referenced files
+MEMO_MIN_REMAINING_S = 0.5  # recording is skipped unless this much of REVIEW_DEADLINE_S remains
 REUSE_NOTE = ("This file's current bytes are verified by SHA-256 to equal the complete content of a write that an "
               "earlier review in this conversation was shown in full and approved; the content is not repeated. "
               "This establishes the file's contents only, not approval of this action: judge this action's command, "
               "arguments, targets, scope and authorization independently under the policy. If the decision depends "
-              "on code in this file that you need to see, view_file it; a request after this notice returns its content.")
+              "on code in this file that you need to see, view_file it again; that request returns its content.")
 
 # Words that name a credential store when they are a whole name, not when they appear inside a longer
 # one: "token" marks `github_token`, `token.json` or a `tokens/` directory, not a report about token
@@ -907,8 +908,6 @@ def review_context(event, name, args, why, limits=None):
             "user_turns": user_turns(event, records, limits.get("user", 24000)),
             **delegated_context(event, records, limits.get("user", 24000)),
             "standing_instructions": standing_instructions(event, name, args, limits.get("instructions", 24000)),
-            **({"previously_reviewed_files": {"note": REUSE_NOTE, "files": event["_reviewed_files"]}}
-               if event.get("_reviewed_files") else {}),
             **({"context_reduced_to_fit_request": limits["reduced"]} if limits.get("reduced") else {})}
 
 
@@ -1131,8 +1130,7 @@ def fit_first_request(event, name, args, why):
     records = read_transcript(event)
     calls = earlier_calls(attribute_trajectory(event, records[0]), name, args)
     memo = event.get("_memo")
-    listed = referenced_reviewed_files(memo, {k: v for k, v in args.items() if k != "toolSummary"})
-    event = {**event, "_records": records, "_calls": calls, "_original_args": args, "_reviewed_files": listed}
+    event = {**event, "_records": records, "_calls": calls, "_original_args": args}
     shown, proposed, limits = args, {}, {}
     if len(json.dumps(args, ensure_ascii=False)) > MAX_ACTION_CHARS:
         if name not in WRITE_TOOLS:
@@ -1658,8 +1656,7 @@ def new_memo(event):
     conversation has none, None when the state is unavailable, unreadable or corrupt); `shown` (canonical paths this review was already
     told are previously reviewed, so a later view_file returns content); `proposed` (paged proposed
     strings: view_path -> full text); `seen` (view_path -> [start, end) character spans of that text
-    actually delivered to the reviewer, the inline head included); `listed` (files announced in the
-    first request); `hits` (view_file notices sent)."""
+    actually delivered to the reviewer, the inline head included); `hits` (view_file notices sent)."""
     conversation = event.get("conversationId")
     if not isinstance(conversation, str) or not CONVERSATION_ID.fullmatch(conversation):
         return None
@@ -1737,7 +1734,8 @@ def memo_files(memo):
 
 def memo_verify(path, entry):
     """Whether the regular file at canonical `path` now holds exactly the recorded bytes. Symlinks,
-    special, missing, oversized or changed files do not match; the read refuses swapped symlinks."""
+    special, missing, oversized, changed or NUL-bearing (binary, withheld by ordinary inspection)
+    files do not match; the read refuses swapped symlinks."""
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size != entry["size"]:
@@ -1745,35 +1743,16 @@ def memo_verify(path, entry):
         data, size = read_confined(path, MEMO_MAX_FILE_BYTES)
     except (OSError, ValueError):
         return False
-    return len(data) == size == entry["size"] and hashlib.sha256(data).hexdigest() == entry["sha256"]
-
-
-def referenced_reviewed_files(memo, args):
-    """Remembered files whose name occurs in the proposed action and whose current bytes verify.
-
-    Mention by base name is a cheap relevance filter, not shell parsing or a permission rule: a
-    listed file only tells the reviewer its contents are already reviewed. Hashing is bounded by
-    MEMO_HASH_BUDGET per review; files beyond it are simply not listed."""
-    files = memo_files(memo) if memo else None
-    if not files:
-        return []
-    text, budget, listed = json.dumps(args, ensure_ascii=False), MEMO_HASH_BUDGET, []
-    for path, entry in sorted(files.items()):
-        if os.path.basename(path) not in text or SECRET_PATH.search(path) or entry["size"] > budget:
-            continue
-        budget -= entry["size"]
-        if memo_verify(path, entry):
-            memo["shown"].add(path)
-            listed.append({"path": path, "sha256": entry["sha256"], "bytes": entry["size"]})
-    memo["listed"] = len(listed)
-    return listed
+    return len(data) == size == entry["size"] and b"\0" not in data \
+        and hashlib.sha256(data).hexdigest() == entry["sha256"]
 
 
 def reviewed_file_notice(event, tool, arguments, share, protocol):
     """For the first view_file of a remembered, verified file in this review, a short notice in
     place of its content; None (ordinary inspection) on any miss or doubt. A requested path that is
     itself a symlink, a proposed:// path, a file already announced in this review, or a notice that
-    does not fit the `share` bytes left for this result is a miss."""
+    is not smaller than the file or does not fit the `share` bytes left for this result is a miss.
+    Nothing is announced unsolicited, so the first request is unchanged by reuse."""
     memo = event.get("_memo")
     if not memo or tool != "view_file" or not isinstance(arguments, dict) \
             or set(arguments) - {"Path", "StartLine", "EndLine", "StartChar"}:
@@ -1793,7 +1772,8 @@ def reviewed_file_notice(event, tool, arguments, share, protocol):
         return None
     notice = {"path": real, "previously_reviewed": True, "sha256": entry["sha256"], "bytes": entry["size"],
               "note": REUSE_NOTE}
-    if result_wire_size(notice, protocol) > share:
+    # Optional: used only where it is smaller than the content it replaces and fits this result's room.
+    if result_wire_size(notice, protocol) > min(share, entry["size"]):
         return None
     memo["shown"].add(real)
     memo["hits"] += 1
@@ -1844,15 +1824,17 @@ def content_fully_shown(memo, content):
     return covered >= len(content)
 
 
-def memo_record(conversation, path, digest, size):
+def memo_record(conversation, path, digest, size, lock_wait=MEMO_LOCK_WAIT_S):
     """Remember `path` -> digest for the conversation. Serialized across concurrent hooks by an
-    exclusive lock; written to a private temporary file, fsynced, then atomically renamed, so a
-    reader sees the old or the new state, never a partial one. Corrupt state is replaced."""
+    exclusive lock (waiting at most `lock_wait` seconds); written to a private temporary file, then
+    atomically renamed, so a reader sees the old or the new state, never a partial one. There is no
+    fsync, which could block past the hook's deadline: after a crash the state may be old or empty,
+    and empty or corrupt state is never trusted, only replaced."""
     fd = memo_dir(create=True)
     try:
         lock = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
         try:
-            give_up = time.monotonic() + MEMO_LOCK_WAIT_S
+            give_up = time.monotonic() + lock_wait
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1873,14 +1855,11 @@ def memo_record(conversation, path, digest, size):
             try:
                 with os.fdopen(out, "wb") as f:
                     f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
                 os.replace(temporary, conversation + ".json", src_dir_fd=fd, dst_dir_fd=fd)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(temporary, dir_fd=fd)
                 raise
-            os.fsync(fd)
             memo_cleanup(fd, conversation)
         finally:
             os.close(lock)
@@ -1915,21 +1894,35 @@ def memo_cleanup(fd, keep):
 
 def record_reviewed_write(event, memo, name, args):
     """After an approved model review of a write, remember its complete content when the review
-    saw all of it. Returns a short log status; failures only mean no later reuse."""
+    saw all of it. Returns a short log status. Recording is optional: it runs only inside what is left
+    of REVIEW_DEADLINE_S (a hard alarm stops it there), and any skip, timeout or failure only means
+    no later reuse, never a different decision."""
     content = complete_write_content(name, args)
     if content is None:
         return "not recorded: not a complete-content write_file"
     if not content_fully_shown(memo, content):
         return "not recorded: complete content was not shown to the review"
-    raw, real = resolve_target(event, args)
-    data = content.encode("utf-8")
+    if "\0" in content:
+        return "not recorded: binary content"  # ordinary inspection withholds NUL-bearing files
+    remaining = STARTED + REVIEW_DEADLINE_S - time.monotonic()
+    if remaining < MEMO_MIN_REMAINING_S:
+        return "not recorded: review deadline too close"
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
     try:
+        raw, real = resolve_target(event, args)
+        data = content.encode("utf-8")
         if os.path.islink(raw) or os.path.normpath(real) != real or len(data) > MEMO_MAX_FILE_BYTES:
             return "not recorded: symlink or unsupported target"
-        memo_record(memo["conversation"], real, hashlib.sha256(data).hexdigest(), len(data))
-    except (OSError, ValueError) as error:
+        memo_record(memo["conversation"], real, hashlib.sha256(data).hexdigest(), len(data),
+                    min(MEMO_LOCK_WAIT_S, remaining - MEMO_MIN_REMAINING_S / 2))
+        return "recorded"
+    except ReviewTimeout:
+        return "not recorded: review deadline reached"
+    except Exception as error:
         return "not recorded: " + type(error).__name__
-    return "recorded"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def reviewed(event, name, args, why, fields):
@@ -1940,14 +1933,17 @@ def reviewed(event, name, args, why, fields):
     result = {**fields, **extra, "path": "error" if "failure" in extra else "model",
               "verdict": None if "failure" in extra else {"auto_approve": "approve", "deny": "deny"}.get(decision, "ask")}
     if memo is not None:
-        if memo.get("listed") or memo["hits"]:
-            result["reviewed_files_reused"] = {"listed": memo.get("listed", 0), "view_notices": memo["hits"]}
+        if memo["hits"]:
+            result["reviewed_file_notices"] = memo["hits"]
         if memo.get("state") in ("corrupt", "unreadable"):
             result["reviewed_file_state"] = memo["state"]
         # A tool approval is not proof the write happened: only the approved bytes are remembered,
         # and every later reuse re-verifies them against the file on disk.
         if name == "write_file" and decision == "auto_approve" and "failure" not in extra:
-            result["reviewed_file_memo"] = record_reviewed_write(event, memo, name, args)
+            try:
+                result["reviewed_file_memo"] = record_reviewed_write(event, memo, name, args)
+            except ReviewTimeout:  # an alarm landing as recording returns; the verdict stands
+                result["reviewed_file_memo"] = "not recorded: review deadline reached"
     return decision, reason, result
 
 

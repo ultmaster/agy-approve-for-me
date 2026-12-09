@@ -26,6 +26,11 @@ SCRIPT = ("import matplotlib\n# " + MARKER + "\n"
           + "".join(f"def panel_{i}():\n    return {i}\n" for i in range(40)))
 
 
+def signal_armed():
+    import signal
+    return signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)
+
+
 def load_hook():
     spec = importlib.util.spec_from_file_location("hook_reuse", HOOK)
     hook = importlib.util.module_from_spec(spec)
@@ -57,11 +62,12 @@ class ReuseTest(unittest.TestCase):
                     "AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{self.stub.server_port}/",
                     "AGY_LLM_GATEWAY_API_KEY": "test-key", "AGY_APPROVE_LOG": str(self.log)}
         self.script = self.scratch / "svg_figs.py"
+        self.transcript = self.tmp / "transcript_full.jsonl"  # absent unless a test writes it
 
     def run_hook(self, args, name="run_command", conversation=CONV, **fields):
         event = {"hookEventName": "PreToolUse", "conversationId": conversation, "cwd": str(self.work),
                  "workspacePaths": [str(self.work)], "lastUserInput": "Generate the figures.",
-                 "transcriptPath": str(self.tmp / "none.jsonl"),
+                 "transcriptPath": str(self.transcript),
                  "toolCall": {"name": name, "id": "call_1", "args": args}, **fields}
         result = subprocess.run([sys.executable, "-I", str(HOOK)], input=json.dumps(event), env=self.env,
                                 cwd=self.tmp, capture_output=True, text=True, timeout=60, check=True)
@@ -86,6 +92,8 @@ class ReuseTest(unittest.TestCase):
 
     def responses(self, index=-1):
         body = self.stub.requests[index]["body"]
+        if "messages" in body:
+            return [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
         return [p["functionResponse"]["response"] for m in body["contents"] for p in m["parts"] if "functionResponse" in p]
 
     def sent(self):
@@ -133,8 +141,7 @@ class ReuseTest(unittest.TestCase):
         self.assertFalse(self.state.exists())
         # A tool approval is not proof of mutation: nothing landed on disk, so there is nothing to reuse.
         self.assertEqual(self.write(), "auto_approve")
-        self.assertEqual(self.run_script(), "auto_approve")
-        self.assertNotIn("previously_reviewed_files", self.context())
+        self.assertEqual(self.assert_ordinary()["error_type"], "FileNotFoundError")
 
     def test_symlink_target_is_not_recorded(self):
         real = self.scratch / "real.py"
@@ -163,52 +170,56 @@ class ReuseTest(unittest.TestCase):
                 self.assertEqual(len(shown["inline_head"]), hook.PROPOSED_INLINE_CHARS)
                 self.assertEqual(self.entry()["reviewed_file_memo"], expected)
         self.script.write_text(content)
-        self.assertEqual(self.run_script(), "auto_approve")
-        self.assertEqual(self.context()["previously_reviewed_files"]["files"][0]["path"], os.path.realpath(self.script))
+        self.assertEqual(self.view()["path"], os.path.realpath(self.script))
 
     # --- reuse -------------------------------------------------------------------------------
 
-    def test_same_conversation_unchanged_file_is_announced_not_resent_and_the_command_is_still_reviewed(self):
+    def view(self, path=None, command=None, conversation=CONV):
+        """A command review in which the reviewer reads the file once; returns that read's result."""
+        path = path or self.script
+        self.assertEqual(self.run_script(command or f"python3 {path}", [[read(path)], verdict()], conversation), "auto_approve")
+        return self.responses(1)[0]
+
+    def test_same_conversation_unchanged_file_gets_a_notice_not_its_bytes_and_the_command_is_still_reviewed(self):
         self.record_and_land()
-        self.assertEqual(self.run_script(), "auto_approve")
-        self.assertEqual(len(self.stub.requests), 1)
+        notice = self.view()
+        self.assertEqual(notice, {"path": os.path.realpath(self.script), "previously_reviewed": True,
+                                  "sha256": hashlib.sha256(SCRIPT.encode()).hexdigest(), "bytes": len(SCRIPT.encode()),
+                                  "note": load_hook().REUSE_NOTE})
+        self.assertIn("not approval of this action", notice["note"])
+        # The command itself is the reviewed action, with its ordinary evidence; nothing is announced unsolicited.
         context = self.context()
-        listed = context["previously_reviewed_files"]
-        self.assertEqual(listed["files"], [{"path": os.path.realpath(self.script),
-                                            "sha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-                                            "bytes": len(SCRIPT.encode())}])
-        self.assertIn("not approval of this action", listed["note"])
-        # The command itself is the reviewed action, with its ordinary evidence.
         self.assertEqual(context["action"], {"tool": "run_command", "args": {"CommandLine": f"python3 {self.script}", "BypassSandbox": True}})
         self.assertEqual(context["why_reviewed"], "command runs outside the terminal sandbox")
+        self.assertNotIn("previously_reviewed", self.stub.requests[0]["raw_text"])
         self.assertNotIn(MARKER, self.sent())
         entry = self.entry()
         self.assertEqual((entry["path"], entry["verdict"]), ("model", "approve"))
-        self.assertEqual(entry["reviewed_files_reused"], {"listed": 1, "view_notices": 0})
+        self.assertEqual(entry["reviewed_file_notices"], 1)
         # Reuse is content evidence only: the model's verdict on the command still decides.
         for answer, expected in (("deny", "deny"), ("ask", "force_ask")):
             with self.subTest(answer=answer):
-                self.assertEqual(self.run_script(replies=[decision(answer)]), expected)
-                self.assertIn("previously_reviewed_files", self.context())
-        # A failed review is not rescued by a hit either.
+                self.assertEqual(self.run_script(replies=[[read(self.script)], decision(answer)]), expected)
+                self.assertTrue(self.responses(1)[0]["previously_reviewed"])
+        # A failed review is not rescued by a hit either: #189's post-inspection technical stop applies.
         self.stub.requests.clear()
-        self.stub.replies = []
+        self.stub.replies = [[read(self.script)]]
         self.stub.reply = "no verdict"
-        self.assertEqual(self.run_hook({"CommandLine": f"python3 {self.script}", "BypassSandbox": True}), "force_ask")
+        self.assertEqual(self.run_hook({"CommandLine": f"python3 {self.script}", "BypassSandbox": True}), "deny")
+        self.assertTrue(self.entry()["technical_stop"])
+        self.assertEqual(self.entry()["verdict"], None)
 
     def test_requested_view_gets_a_notice_first_and_content_when_asked_again(self):
         self.record_and_land()
         self.assertEqual(self.run_script("make figures", [[read(self.script)], [read(self.script)], verdict()]), "auto_approve")
-        self.assertNotIn("previously_reviewed_files", self.context(0))
         notice = self.responses(1)[0]
         self.assertTrue(notice["previously_reviewed"])
         self.assertNotIn("content", notice)
         self.assertNotIn(MARKER, self.stub.requests[1]["raw_text"])
         self.assertIn(MARKER, self.responses(2)[1]["content"])  # a repeated request is ordinary inspection
-        self.assertEqual(self.entry()["reviewed_files_reused"], {"listed": 0, "view_notices": 1})
-        # A listed file is already announced, so viewing it returns its content.
-        self.assertEqual(self.run_script(replies=[[read(self.script)], verdict()]), "auto_approve")
-        self.assertIn(MARKER, self.responses(1)[0]["content"])
+        self.assertEqual(self.entry()["reviewed_file_notices"], 1)
+        # Each review starts afresh.
+        self.assertTrue(self.view()["previously_reviewed"])
 
     def test_both_protocols_announce_without_resending(self):
         self.record_and_land()
@@ -221,11 +232,11 @@ class ReuseTest(unittest.TestCase):
 
     # --- misses fall back to ordinary inspection ---------------------------------------------
 
-    def assert_ordinary(self, path=None):
-        """No listing, and a requested read returns the actual content."""
-        self.assertEqual(self.run_script(f"python3 {path or self.script}", [[read(path or self.script)], verdict()]), "auto_approve")
-        self.assertNotIn("previously_reviewed_files", self.context())
-        return self.responses(1)[0]
+    def assert_ordinary(self, path=None, conversation=CONV):
+        """A requested read gets ordinary inspection (content or error), never a notice."""
+        result = self.view(path, conversation=conversation)
+        self.assertNotIn("previously_reviewed", result)
+        return result
 
     def test_modified_file_misses(self):
         self.record_and_land()
@@ -233,18 +244,12 @@ class ReuseTest(unittest.TestCase):
             with self.subTest(same_size=len(changed) == len(SCRIPT)):
                 self.script.write_text(changed)
                 self.assertIn(MARKER, self.assert_ordinary()["content"])
-                self.assertNotIn("reviewed_files_reused", self.entry())
-                # The view request is a miss too, not only the listing.
-                self.assertEqual(self.run_script("make figures", [[read(self.script)], verdict()]), "auto_approve")
-                self.assertIn(MARKER, self.responses(1)[0]["content"])
+                self.assertNotIn("reviewed_file_notices", self.entry())
 
     def test_distinct_conversation_misses(self):
         self.record_and_land()
-        self.assertEqual(self.run_script(replies=[[read(self.script)], verdict()], conversation=OTHER), "auto_approve")
-        self.assertNotIn("previously_reviewed_files", self.context())
-        self.assertIn(MARKER, self.responses(1)[0]["content"])
-        self.assertEqual(self.run_script(replies=[[read(self.script)], verdict()], conversation="conv-x"), "auto_approve")
-        self.assertIn(MARKER, self.responses(1)[0]["content"])
+        self.assertIn(MARKER, self.assert_ordinary(conversation=OTHER)["content"])
+        self.assertIn(MARKER, self.assert_ordinary(conversation="conv-x")["content"])
 
     def test_symlinks_missing_and_special_files_miss(self):
         self.record_and_land()
@@ -255,8 +260,7 @@ class ReuseTest(unittest.TestCase):
         moved = self.scratch / "moved.py"
         self.script.rename(moved)
         self.script.symlink_to(moved)
-        self.assertEqual(self.run_script(replies=[verdict()]), "auto_approve")
-        self.assertNotIn("previously_reviewed_files", self.context())
+        self.assertIn(MARKER, self.assert_ordinary()["content"])
         self.script.unlink()
         self.assertEqual(self.assert_ordinary()["error_type"], "FileNotFoundError")
         os.mkfifo(self.script)
@@ -287,8 +291,7 @@ class ReuseTest(unittest.TestCase):
         # Corrupt state is replaced by the next recorded approval, never trusted.
         state.write_text("{not json")
         self.record_and_land()
-        self.assertEqual(self.run_script(), "auto_approve")
-        self.assertIn("previously_reviewed_files", self.context())
+        self.assertTrue(self.view()["previously_reviewed"])
 
     def test_expired_entries_are_ignored(self):
         hook = load_hook()
@@ -299,6 +302,131 @@ class ReuseTest(unittest.TestCase):
             entry["recorded_at"] -= hook.MEMO_TTL_S + 1
         state.write_text(json.dumps(data))
         self.assertIn(MARKER, self.assert_ordinary()["content"])
+
+    # --- Codex review of 32bdde0: findings 1-4 and the history advisory ------------------------
+
+    def test_finding1_notices_never_change_the_first_request_or_displace_a_read(self):
+        hook = load_hook()
+        self.record_and_land()
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                firsts = {}
+                for conversation in (CONV, OTHER):  # with and without a verified entry for the named file
+                    self.assertEqual(self.run_script(replies=[verdict()], conversation=conversation), "auto_approve")
+                    firsts[conversation] = self.stub.requests[0]["raw_text"].replace(OTHER, CONV)
+                self.assertEqual(firsts[CONV], firsts[OTHER])
+        # A notice is used only where it fits the room for that result and is smaller than the file;
+        # otherwise ordinary inspection runs and the file is not marked as announced.
+        event = {"conversationId": CONV, "cwd": str(self.work)}
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)}):
+            memo = hook.new_memo(event)
+            event["_memo"] = memo
+            self.assertIsNone(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, 200, "genai"))
+            self.assertEqual((memo["shown"], memo["hits"]), (set(), 0))
+            self.assertTrue(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, 10 ** 6, "openai"))
+            self.assertEqual(memo["hits"], 1)
+        tiny = self.scratch / "tiny.py"
+        self.stub.replies = [verdict()]
+        self.assertEqual(self.run_hook({"Path": str(tiny), "Content": "x = 1\n", "Overwrite": True}, name="write_file"), "auto_approve")
+        self.assertEqual(self.entry()["reviewed_file_memo"], "recorded")
+        tiny.write_text("x = 1\n")
+        self.assertEqual(self.assert_ordinary(tiny)["content"], "x = 1\n")
+
+    def test_finding2_a_same_named_file_elsewhere_is_not_evidence_for_the_named_path(self):
+        figure = self.scratch / "figure.py"
+        self.assertEqual(self.write(path=figure), "auto_approve")
+        figure.write_text(SCRIPT)
+        missing = self.work / "figure.py"
+        self.assertEqual(self.run_script(f"python3 {missing}", [[read(missing)], verdict()]), "auto_approve")
+        self.assertNotIn("previously_reviewed", self.sent())
+        self.assertEqual(self.responses(1)[0]["error_type"], "FileNotFoundError")
+        missing.write_text(SCRIPT)  # identical bytes at a different path are still not the reviewed file
+        self.assertIn(MARKER, self.assert_ordinary(missing)["content"])
+        self.assertTrue(self.view(figure)["previously_reviewed"])  # the exact resolved file still hits
+
+    def deadline_hook(self, remaining):
+        """The hook module in-process, with the process start moved so `remaining` seconds are left."""
+        hook = self.module()
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        hook.STARTED = time.monotonic() - hook.REVIEW_DEADLINE_S + remaining
+        return hook
+
+    def decide_write(self, hook):
+        self.stub.replies = [verdict()]
+        event = {"conversationId": CONV, "cwd": str(self.work), "workspacePaths": [str(self.work)],
+                 "transcriptPath": str(self.transcript)}
+        result = hook.decide(event, "write_file", {"Path": str(self.script), "Content": SCRIPT, "Overwrite": True})
+        return result, time.monotonic() - hook.STARTED
+
+    def test_finding3_recording_stays_inside_the_review_deadline_and_keeps_the_verdict(self):
+        import fcntl
+        hook = self.deadline_hook(1.5)
+        hook.memo_record(CONV, "/tmp/agy-reuse-test/a.py", "0" * 64, 1)
+        fd = os.open(self.state / ".lock", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # real contention for the whole remaining budget
+        try:
+            (decided, _, fields), elapsed = self.decide_write(hook)
+        finally:
+            os.close(fd)
+        self.assertEqual((decided, fields["verdict"]), ("auto_approve", "approve"))
+        self.assertEqual(fields["reviewed_file_memo"], "not recorded: TimeoutError")
+        self.assertLess(elapsed, hook.REVIEW_DEADLINE_S)
+        # Recording that would run past the deadline is interrupted there; the verdict stands.
+        hook = self.deadline_hook(1.0)
+        with mock.patch.object(hook, "memo_record", side_effect=lambda *a: time.sleep(5)):
+            (decided, _, fields), elapsed = self.decide_write(hook)
+        self.assertEqual((decided, fields["reviewed_file_memo"]), ("auto_approve", "not recorded: review deadline reached"))
+        self.assertLess(elapsed, hook.REVIEW_DEADLINE_S + .1)
+        # Too little time left: recording is skipped outright.
+        with mock.patch.object(hook, "MEMO_MIN_REMAINING_S", 10.0):
+            hook.STARTED = time.monotonic() - hook.REVIEW_DEADLINE_S + 5
+            (decided, _, fields), _ = self.decide_write(hook)
+        self.assertEqual((decided, fields["reviewed_file_memo"]), ("auto_approve", "not recorded: review deadline too close"))
+        # Any other recording failure keeps the verdict too.
+        hook.STARTED = time.monotonic()
+        with mock.patch.object(hook, "memo_record", side_effect=RuntimeError("bug")):
+            (decided, _, fields), _ = self.decide_write(hook)
+        self.assertEqual((decided, fields["reviewed_file_memo"]), ("auto_approve", "not recorded: RuntimeError"))
+        self.assertFalse(signal_armed())
+
+    def test_finding4_nul_content_is_neither_recorded_nor_reused(self):
+        binary = "#!/bin/sh\n\0echo " + MARKER + "\n"
+        self.assertEqual(self.write(binary), "auto_approve")
+        self.assertEqual(self.entry()["reviewed_file_memo"], "not recorded: binary content")
+        self.assertFalse(self.state.exists())
+        # An existing entry for NUL-bearing bytes (recorded before this check) is not trusted either.
+        self.record_and_land()
+        data = binary.encode()
+        self.script.write_bytes(data)
+        state = self.state / (CONV + ".json")
+        stored = json.loads(state.read_text())
+        stored["files"][os.path.realpath(self.script)].update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        state.write_text(json.dumps(stored))
+        result = self.assert_ordinary()
+        self.assertEqual((result["error_type"], result["error"]), ("ValueError", "binary file"))
+        self.assertNotIn(MARKER, self.sent())
+
+    def test_history_still_carries_the_earlier_write_arguments(self):
+        self.record_and_land()
+        call = {"name": "write_file", "args": {"Path": str(self.script), "Content": SCRIPT, "Overwrite": True}}
+        self.transcript.write_text("".join(json.dumps(r) + "\n" for r in (
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "Make the figures."},
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [call]},
+            {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Created file."})))
+        for protocol in ("genai", "openai"):
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.assertEqual(self.run_script(replies=[[read(self.script)], verdict()]), "auto_approve")
+                body = self.stub.requests[0]["body"]
+                text = body["contents"][0]["parts"][0]["text"] if protocol == "genai" else body["messages"][1]["content"]
+                history = json.loads(text)["recent_agent_actions"]
+                self.assertEqual(history, [{"tool": "write_file", "args": call["args"], "result": "done"}])
+                notice = self.responses(1)[0]
+                self.assertTrue(notice["previously_reviewed"])
+                self.assertNotIn("content", notice)
 
     # --- state durability and concurrency ----------------------------------------------------
 
@@ -351,11 +479,10 @@ class ReuseTest(unittest.TestCase):
         fd = os.open(self.state / ".lock", os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            with mock.patch.object(hook, "MEMO_LOCK_WAIT_S", .2):
-                started = time.monotonic()
-                with self.assertRaises(TimeoutError):
-                    hook.memo_record(CONV, "/tmp/agy-reuse-test/b.py", "1" * 64, 1)
-                self.assertLess(time.monotonic() - started, 2)
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                hook.memo_record(CONV, "/tmp/agy-reuse-test/b.py", "1" * 64, 1, .2)
+            self.assertLess(time.monotonic() - started, 2)
         finally:
             os.close(fd)
         self.assertEqual(list(self.memo()), ["/tmp/agy-reuse-test/a.py"])
