@@ -1534,7 +1534,7 @@ class HookTest(unittest.TestCase):
         return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
                [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
 
-    def chain_setup(self, instructions_chars=14900):
+    def chain_setup(self, instructions_chars=14293):  # 3-byte chars: total requests sit just under 512 KiB
         self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
         (self.work / "AGENTS.md").write_text("事" * instructions_chars)
         (self.work / "m0.py").write_text("import m1\n")
