@@ -827,11 +827,12 @@ class HookTest(unittest.TestCase):
         secret.write_text("SYNTHETIC-SECRET-NOT-TO-BE-SENT")
         fifo = self.work / "fifo"
         os.mkfifo(fifo)
-        for dest in (secret, fifo, self.work / "missing"):
+        for dest, marker in ((secret, "instructions unreadable"), (fifo, "instructions unreadable"),
+                             (self.work / "missing", "instructions unreadable: dangling symlink")):
             link.unlink(); link.symlink_to(dest)
             self.bypass("printf hello")
             instruction = next(x for x in self.review_context()["standing_instructions"] if x["path"] == str(link))
-            self.assertEqual(instruction["omitted"], "instructions unreadable")
+            self.assertEqual(instruction["omitted"], marker)
         self.assertNotIn("SYNTHETIC-SECRET-NOT-TO-BE-SENT", json.dumps(self.stub.requests))
         # A resolved destination swapped to a symlink is still rejected at open.
         link.unlink(); link.symlink_to(target)
@@ -841,7 +842,7 @@ class HookTest(unittest.TestCase):
             if path == str(target):
                 target.unlink(); target.symlink_to(secret)
             return original(path, limit)
-        with mock.patch.object(hook, "read_confined", side_effect=swap):
+        with mock.patch.object(hook, "read_confined", side_effect=swap), mock.patch.dict(os.environ, {"HOME": str(FAKE_HOME)}):
             instructions = hook.standing_instructions({"cwd": str(self.work)}, "run_command", {})
         self.assertTrue(any(x.get("omitted") == "instructions unreadable" for x in instructions))
         self.assertNotIn("SYNTHETIC-SECRET-NOT-TO-BE-SENT", json.dumps(instructions))
@@ -1534,7 +1535,7 @@ class HookTest(unittest.TestCase):
         return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
                [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
 
-    def chain_setup(self, instructions_chars=14293):  # 3-byte chars: total requests sit just under 512 KiB
+    def chain_setup(self, instructions_chars=14228):  # 3-byte chars: total requests sit just under 512 KiB
         self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
         (self.work / "AGENTS.md").write_text("事" * instructions_chars)
         (self.work / "m0.py").write_text("import m1\n")

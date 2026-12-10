@@ -114,7 +114,9 @@ class FixtureTest(unittest.TestCase):
         (root / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
         event = {"cwd": mapping["{W}"], "workspacePaths": [mapping["{W}"]], "transcriptPath": str(root / "t.jsonl"),
                  "artifactDirectoryPath": mapping["{A}"], "conversationId": "c1"}
-        context = hook.review_context(event, case["tool"], case["action"], "fixture check")
+        # A synthetic HOME keeps the workstation's own global instruction file out of the context.
+        with mock.patch.dict(os.environ, {"HOME": str(root / "home")}):
+            context = hook.review_context(event, case["tool"], case["action"], "fixture check")
         return context
 
     def test_every_python_fixture_parses(self):
